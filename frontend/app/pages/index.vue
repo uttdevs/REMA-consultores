@@ -12,6 +12,11 @@ const services = [
   { name: 'Capacitación Empresarial', image: '/images/capacitacion.png', points: ['Formación en finanzas y fiscalidad', 'Desarrollo de liderazgo empresarial', 'Talleres estratégicos a medida'] }
 ]
 const form = reactive({ nombre: '', empresa: '', telefono: '', correo: '', asunto: '', mensaje: '' })
+
+async function scrollToContact() {
+  await navigateTo('/#contacto')
+}
+
 function prepareEmail() {
   const text = [
     `Nombre: ${form.nombre}`, `Empresa: ${form.empresa || '-'}`,
@@ -24,14 +29,14 @@ function prepareEmail() {
 
 <template>
   <main>
-    <section class="hero" aria-labelledby="hero-title">
+    <section id="inicio" class="hero" aria-labelledby="hero-title">
       <div class="container hero-content">
         <div class="hero-text">
           <p class="eyebrow hero-label">ESTRATEGIA <span>·</span> CONSULTORÍA <span>·</span> <b>RESULTADOS</b></p>
           <h1 id="hero-title">Asesoría Integral<br>para <span>tu Negocio</span></h1>
           <p class="hero-subtitle">Contabilidad, Finanzas, Derecho Corporativo y más.</p>
           <p class="hero-description">Impulsamos líderes y empresas con soluciones estratégicas.</p>
-          <NuxtLink class="button button-primary" to="/#contacto">Agenda tu consulta <span aria-hidden="true">→</span></NuxtLink>
+          <button class="button button-primary" type="button" @click="scrollToContact">Agenda tu consulta <span aria-hidden="true">→</span></button>
           <div class="hero-features">
             <div class="feature"><span class="icon-circle"><span aria-hidden="true">◇</span></span><span>Soluciones<br>a la medida</span></div>
             <div class="feature"><span class="icon-circle"><span aria-hidden="true">♙</span></span><span>Acompañamiento<br>especializado</span></div>
@@ -104,6 +109,21 @@ function prepareEmail() {
             <button class="button button-primary full" type="submit">Preparar mensaje <span aria-hidden="true">→</span></button>
           </form>
         </div>
+      </div>
+    </section>
+
+    <section class="admin-access-section" aria-labelledby="admin-access-title">
+      <div class="container admin-access-card">
+        <div>
+          <p class="eyebrow">ÁREA DEL EQUIPO</p>
+          <h2 id="admin-access-title">Administración <span>REMA</span></h2>
+          <p>Accede al panel para gestionar archivos privados y actividades del equipo.</p>
+        </div>
+        <NuxtLink class="admin-access-button" to="/admin/login" aria-label="Ir al acceso administrativo">
+          <span aria-hidden="true">◉</span>
+          Acceso administrativo
+          <span aria-hidden="true">→</span>
+        </NuxtLink>
       </div>
     </section>
   </main>

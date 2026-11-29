@@ -35,6 +35,10 @@ npm run build
 npm run preview
 ```
 
+## Pruebas de navegación y scroll
+
+Ejecuta `pnpm test:e2e` para comprobar la estabilidad del inicio, la restauración al recargar, los enlaces internos y el desplazamiento responsivo. Si Playwright no tiene Chromium instalado, ejecuta `pnpm exec playwright install chromium` una vez.
+
 Para guardar los artículos de forma estable en un servidor con Node y disco persistente, establece la variable de entorno `REMA_POSTS_FILE` con una ruta escribible que sobreviva a las actualizaciones (ejemplo: `/var/lib/rema/posts.json`). El proceso necesita permisos de lectura/escritura. Si se configura una ruta distinta, copia primero `data/posts.json` a esa ubicación para conservar los artículos de ejemplo.
 
 ### Consideraciones antes de publicar la web en Internet

@@ -19,10 +19,20 @@ import (
 	"rema-backend/internal/contacto"
 	"rema-backend/internal/database"
 	"rema-backend/internal/middleware"
+	articles "rema-backend/internal/modules/articles"
+	storageapp "rema-backend/internal/modules/storage"
+	storageconfig "rema-backend/internal/modules/storage/config"
+	storagehandlers "rema-backend/internal/modules/storage/handlers"
+	storageproviders "rema-backend/internal/modules/storage/providers"
+	storager2 "rema-backend/internal/modules/storage/providers/cloudflare_r2"
+	storagerepositories "rema-backend/internal/modules/storage/repositories"
+	storageservices "rema-backend/internal/modules/storage/services"
 )
 
 func main() {
-	config.Cargar(".env", "../.env")
+	if err := config.Cargar(); err != nil {
+		log.Fatalf("no se pudo cargar la configuracion local: %v", err)
+	}
 
 	db, err := database.Abrir()
 	if err != nil {
@@ -39,6 +49,26 @@ func main() {
 	// --- Registro de módulos de la aplicación ---
 	contacto.RegistrarRutas(mux, db)
 	auth.RegistrarRutas(mux, db)
+	storageCfg, err := storageconfig.FromEnv()
+	var storageProvider storageproviders.StorageProvider = &storager2.UnavailableProvider{}
+	if err != nil {
+		log.Printf("storage: Cloudflare R2 no configurado o invalido; el modulo respondera con STORAGE_PROVIDER_ERROR: %v", err)
+	} else {
+		storageProvider, err = storageapp.NewProvider(storageCfg)
+		if err != nil {
+			log.Printf("storage: no se pudo inicializar R2: %v", err)
+			storageProvider = &storager2.UnavailableProvider{}
+		}
+	}
+	storageRepo := storagerepositories.NewMySQL(db)
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	if err := storageRepo.CreateTables(ctx); err != nil {
+		log.Printf("storage: advertencia al crear/verificar tablas: %v", err)
+	}
+	cancel()
+	storageService := storageservices.New(storageRepo, storageProvider, storageCfg)
+	storagehandlers.RegisterRoutes(mux, db, storageService)
+	articles.RegisterRoutes(mux, db, storageService)
 	// chatbot.RegistrarRutas(mux, db)
 	// blog.RegistrarRutas(mux, db)
 	// nube.RegistrarRutas(mux, db)

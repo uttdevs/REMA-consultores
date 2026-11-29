@@ -1,8 +1,12 @@
 <template>
   <div class="site-shell">
-    <SiteHeader />
+    <SiteHeader v-if="!route.path.startsWith('/admin')" />
     <NuxtPage />
-    <SiteFooter />
-    <ChatWidget />
+    <SiteFooter v-if="!route.path.startsWith('/admin')" />
+    <ChatWidget v-if="!route.path.startsWith('/admin')" />
   </div>
 </template>
+
+<script setup lang="ts">
+const route = useRoute()
+</script>
