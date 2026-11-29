@@ -52,3 +52,25 @@ go build -o rema-backend ./cmd/api
 ```bash
 go test -v ./...
 ```
+
+### 4. Inicializar usuarios locales de prueba
+El comando crea o verifica usuarios, sin modificar registros existentes:
+
+```powershell
+$env:APP_ENV='development'
+$env:SEED_ADMIN_PASSWORD='contraseña-local-del-administrador'
+$env:SEED_EDITOR_PASSWORD='contraseña-local-del-editor'
+go run ./cmd/seed-users
+```
+
+En producción el comando se rechaza si `APP_ENV=production` o `ENVIRONMENT=production`.
+Las contraseñas se proporcionan únicamente mediante variables de entorno y no se escriben en el repositorio.
+
+### 5. Comprobar Cloudflare R2
+Desde `backend/`, después de configurar las variables R2:
+
+```powershell
+go run ./cmd/check-r2
+```
+
+El diagnóstico ejecuta `HeadBucket`; no sube ni elimina archivos. La guía para crear el bucket, preparar credenciales y configurar CORS está en [docs/configuracion-cloudflare-r2.md](../docs/configuracion-cloudflare-r2.md).

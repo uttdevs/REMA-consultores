@@ -4,21 +4,31 @@ package config
 
 import (
 	"bufio"
+	"errors"
+	"fmt"
 	"os"
+	"path/filepath"
 	"strings"
 )
 
 // Cargar lee uno o varios archivos .env (CLAVE=valor). Las variables que ya
 // existen en el entorno no se sobreescriben. Si el archivo no existe, se ignora.
-// Si no se especifican rutas, busca por defecto en ".env" y "../.env".
-func Cargar(rutas ...string) {
+// Sin rutas, busca el .env junto al go.mod más cercano al directorio actual.
+func Cargar(rutas ...string) error {
 	if len(rutas) == 0 {
-		rutas = []string{".env", "../.env"}
+		ruta, err := rutaEnvDelModulo()
+		if err != nil {
+			return err
+		}
+		rutas = []string{ruta}
 	}
 	for _, ruta := range rutas {
 		f, err := os.Open(ruta)
 		if err != nil {
-			continue
+			if errors.Is(err, os.ErrNotExist) {
+				continue
+			}
+			return fmt.Errorf("no se pudo abrir el archivo de entorno %q: %w", filepath.Base(ruta), err)
 		}
 		sc := bufio.NewScanner(f)
 		for sc.Scan() {
@@ -42,7 +52,35 @@ func Cargar(rutas ...string) {
 				_ = os.Setenv(clave, valor)
 			}
 		}
-		_ = f.Close()
+		scanErr := sc.Err()
+		closeErr := f.Close()
+		if scanErr != nil {
+			return fmt.Errorf("no se pudo leer el archivo de entorno %q: %w", filepath.Base(ruta), scanErr)
+		}
+		if closeErr != nil {
+			return fmt.Errorf("no se pudo cerrar el archivo de entorno %q: %w", filepath.Base(ruta), closeErr)
+		}
+	}
+	return nil
+}
+
+func rutaEnvDelModulo() (string, error) {
+	directorio, err := os.Getwd()
+	if err != nil {
+		return "", fmt.Errorf("no se pudo determinar el directorio actual: %w", err)
+	}
+	actual := directorio
+	for {
+		if _, err := os.Stat(filepath.Join(actual, "go.mod")); err == nil {
+			return filepath.Join(actual, ".env"), nil
+		} else if !errors.Is(err, os.ErrNotExist) {
+			return "", fmt.Errorf("no se pudo localizar go.mod: %w", err)
+		}
+		padre := filepath.Dir(actual)
+		if padre == actual {
+			return filepath.Join(directorio, ".env"), nil
+		}
+		actual = padre
 	}
 }
 
