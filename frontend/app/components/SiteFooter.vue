@@ -4,7 +4,10 @@
       <NuxtLink to="/" aria-label="Volver al inicio" class="footer-logo">
         <img src="/images/logo-rema-original.png" alt="REMA Consultores" width="95" height="90">
       </NuxtLink>
-      <p>Transformamos el futuro de los negocios a través del conocimiento y la asesoría estratégica.</p>
+      <div class="footer-brand-copy">
+        <p>Transformamos el futuro de los negocios a través del conocimiento y la asesoría estratégica.</p>
+        <NuxtLink class="footer-admin-link" to="/admin/login">Administrar artículos</NuxtLink>
+      </div>
       <div class="footer-col">
         <strong>Contacto</strong>
         <a href="mailto:contacto@remaconsultores.com">contacto@remaconsultores.com</a>

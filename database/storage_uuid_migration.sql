@@ -38,8 +38,10 @@ CREATE TABLE IF NOT EXISTS storage_archivos (
 CREATE TABLE IF NOT EXISTS storage_actividad (
   id BIGINT UNSIGNED NOT NULL AUTO_INCREMENT PRIMARY KEY,
   usuario_id CHAR(36) NOT NULL,
+  usuario_nombre VARCHAR(512) NULL,
   accion ENUM('subida','descarga','eliminacion') NOT NULL,
   archivo_id CHAR(36) NOT NULL,
+  archivo_nombre VARCHAR(255) NULL,
   fecha DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
   INDEX idx_storage_actividad_usuario (usuario_id),
   INDEX idx_storage_actividad_accion (accion),

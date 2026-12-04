@@ -17,6 +17,7 @@ func RegisterRoutes(mux *http.ServeMux, db *sql.DB, service *services.Service) {
 	mux.HandleFunc("POST /api/v1/storage/carpetas", auth.RequerirAutenticado(db, createFolder(service)))
 	mux.HandleFunc("POST /api/v1/storage/archivos/solicitar-subida", auth.RequerirAutenticado(db, requestUpload(service)))
 	mux.HandleFunc("POST /api/v1/storage/archivos/{id}/confirmar", auth.RequerirAutenticado(db, confirmUpload(service)))
+	mux.HandleFunc("DELETE /api/v1/storage/archivos/{id}/pendiente", auth.RequerirAutenticado(db, cancelUpload(service)))
 	mux.HandleFunc("GET /api/v1/storage/archivos/{id}/descargar", auth.RequerirAutenticado(db, downloadFile(service)))
 	mux.HandleFunc("PATCH /api/v1/storage/archivos/{id}", auth.RequerirAutenticado(db, updateFile(service)))
 	mux.HandleFunc("DELETE /api/v1/storage/archivos/{id}", auth.RequerirAutenticado(db, deleteFile(service)))
@@ -32,7 +33,12 @@ func getContent(service *services.Service) http.HandlerFunc {
 			respondError(w, http.StatusBadRequest, "INVALID_ID", "ID de carpeta requerido")
 			return
 		}
-		folders, files, err := service.ListContent(r.Context(), id)
+		usuario, ok := userID(r)
+		if !ok {
+			respondError(w, http.StatusUnauthorized, "UNAUTHORIZED", "Sesion requerida")
+			return
+		}
+		folders, files, err := service.ListContent(r.Context(), usuario, userRole(r), id)
 		if err != nil {
 			handleServiceError(w, err)
 			return
@@ -55,7 +61,7 @@ func createFolder(service *services.Service) http.HandlerFunc {
 		if !readJSON(w, r, &input) {
 			return
 		}
-		folder, err := service.CreateFolder(r.Context(), usuario, input.Nombre, input.CarpetaPadreID)
+		folder, err := service.CreateFolder(r.Context(), usuario, userRole(r), input.Nombre, input.CarpetaPadreID)
 		if err != nil {
 			handleServiceError(w, err)
 			return
@@ -80,7 +86,7 @@ func requestUpload(service *services.Service) http.HandlerFunc {
 		if !readJSON(w, r, &input) {
 			return
 		}
-		file, url, err := service.RequestUpload(r.Context(), usuario, input.Nombre, input.CarpetaPadreID, input.MIMEType, input.TamanoBytes)
+		file, url, err := service.RequestUpload(r.Context(), usuario, userRole(r), input.Nombre, input.CarpetaPadreID, input.MIMEType, input.TamanoBytes)
 		if err != nil {
 			handleServiceError(w, err)
 			return
@@ -96,7 +102,7 @@ func confirmUpload(service *services.Service) http.HandlerFunc {
 			respondError(w, http.StatusUnauthorized, "UNAUTHORIZED", "Sesion requerida")
 			return
 		}
-		file, err := service.ConfirmUpload(r.Context(), usuario, pathID(r))
+		file, err := service.ConfirmUpload(r.Context(), usuario, userRole(r), pathID(r))
 		if err != nil {
 			handleServiceError(w, err)
 			return
@@ -112,7 +118,7 @@ func downloadFile(service *services.Service) http.HandlerFunc {
 			respondError(w, http.StatusUnauthorized, "UNAUTHORIZED", "Sesion requerida")
 			return
 		}
-		url, err := service.DownloadURL(r.Context(), usuario, pathID(r))
+		url, err := service.DownloadURL(r.Context(), usuario, userRole(r), pathID(r))
 		if err != nil {
 			handleServiceError(w, err)
 			return
@@ -155,7 +161,7 @@ func updateFile(service *services.Service) http.HandlerFunc {
 				parent = &text
 			}
 		}
-		file, err := service.UpdateFile(r.Context(), usuario, pathID(r), name, parent, moveToRoot)
+		file, err := service.UpdateFile(r.Context(), usuario, userRole(r), pathID(r), name, parent, moveToRoot)
 		if err != nil {
 			handleServiceError(w, err)
 			return
@@ -171,7 +177,22 @@ func deleteFile(service *services.Service) http.HandlerFunc {
 			respondError(w, http.StatusUnauthorized, "UNAUTHORIZED", "Sesion requerida")
 			return
 		}
-		if err := service.DeleteFile(r.Context(), usuario, pathID(r)); err != nil {
+		if err := service.DeleteFile(r.Context(), usuario, userRole(r), pathID(r)); err != nil {
+			handleServiceError(w, err)
+			return
+		}
+		w.WriteHeader(http.StatusNoContent)
+	}
+}
+
+func cancelUpload(service *services.Service) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		usuario, ok := userID(r)
+		if !ok {
+			respondError(w, http.StatusUnauthorized, "UNAUTHORIZED", "Sesion requerida")
+			return
+		}
+		if err := service.CancelUpload(r.Context(), usuario, userRole(r), pathID(r)); err != nil {
 			handleServiceError(w, err)
 			return
 		}
@@ -186,8 +207,16 @@ func deleteFolder(service *services.Service) http.HandlerFunc {
 			respondError(w, http.StatusUnauthorized, "UNAUTHORIZED", "Sesion requerida")
 			return
 		}
-		recursive, _ := strconv.ParseBool(r.URL.Query().Get("recursivo"))
-		if err := service.DeleteFolder(r.Context(), usuario, pathID(r), recursive); err != nil {
+		recursive := false
+		if value := r.URL.Query().Get("recursivo"); value != "" {
+			var err error
+			recursive, err = strconv.ParseBool(value)
+			if err != nil {
+				respondError(w, http.StatusBadRequest, "VALIDATION_ERROR", "El parámetro recursivo debe ser true o false")
+				return
+			}
+		}
+		if err := service.DeleteFolder(r.Context(), usuario, userRole(r), pathID(r), recursive); err != nil {
 			handleServiceError(w, err)
 			return
 		}

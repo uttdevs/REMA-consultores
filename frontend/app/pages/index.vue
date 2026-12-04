@@ -112,19 +112,5 @@ function prepareEmail() {
       </div>
     </section>
 
-    <section class="admin-access-section" aria-labelledby="admin-access-title">
-      <div class="container admin-access-card">
-        <div>
-          <p class="eyebrow">ÁREA DEL EQUIPO</p>
-          <h2 id="admin-access-title">Administración <span>REMA</span></h2>
-          <p>Accede al panel para gestionar archivos privados y actividades del equipo.</p>
-        </div>
-        <NuxtLink class="admin-access-button" to="/admin/login" aria-label="Ir al acceso administrativo">
-          <span aria-hidden="true">◉</span>
-          Acceso administrativo
-          <span aria-hidden="true">→</span>
-        </NuxtLink>
-      </div>
-    </section>
   </main>
 </template>

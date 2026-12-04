@@ -4,6 +4,10 @@ export default <RouterOptions>{
   scrollBehavior(to, from, savedPosition) {
     if (import.meta.server) return
 
+    if (from.matched.length === 0) {
+      return { top: 0, left: 0, behavior: 'instant' }
+    }
+
     if (savedPosition) {
       return savedPosition
     }

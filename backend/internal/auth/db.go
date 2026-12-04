@@ -53,6 +53,10 @@ func authCrearTablasSiNoExisten(ctx context.Context, db *sql.DB) error {
 		return fmt.Errorf("error al verificar/crear tabla sesiones: %w", err)
 	}
 
+	if err := migrarGestionUsuarios(ctx, db); err != nil {
+		return fmt.Errorf("error al migrar gestión de usuarios: %w", err)
+	}
+
 	// Sembrar usuario administrador por defecto si la tabla está vacía
 	var totalUsuarios int
 	err := db.QueryRowContext(ctx, "SELECT COUNT(*) FROM usuarios").Scan(&totalUsuarios)
@@ -237,15 +241,6 @@ func authEliminarSesion(ctx context.Context, db *sql.DB, token string) error {
 	return err
 }
 
-// authEliminarSesionesDeUsuario revoca todas las sesiones de un usuario (para reseteo o bloqueo).
-func authEliminarSesionesDeUsuario(ctx context.Context, db *sql.DB, usuarioID string) error {
-	ctx, cancel := context.WithTimeout(ctx, 3*time.Second)
-	defer cancel()
-
-	_, err := db.ExecContext(ctx, "DELETE FROM sesiones WHERE usuario_id = ?", usuarioID)
-	return err
-}
-
 // authListarUsuarios consulta la lista paginada de usuarios para el panel administrativo.
 func authListarUsuarios(ctx context.Context, db *sql.DB, page, limit int) ([]UsuarioPublico, int64, error) {
 	ctx, cancel := context.WithTimeout(ctx, 4*time.Second)
@@ -322,6 +317,28 @@ func authActualizarUsuario(ctx context.Context, db *sql.DB, id string, nombre *s
 	ctx, cancel := context.WithTimeout(ctx, 4*time.Second)
 	defer cancel()
 
+	tx, err := db.BeginTx(ctx, nil)
+	if err != nil {
+		return nil, err
+	}
+	defer tx.Rollback()
+
+	var oldRole string
+	var oldActive bool
+	if err := tx.QueryRowContext(ctx, "SELECT rol, activo FROM usuarios WHERE id = ? FOR UPDATE", id).Scan(&oldRole, &oldActive); err != nil {
+		return nil, err
+	}
+	newRole, newActive := oldRole, oldActive
+	if rol != nil {
+		newRole = *rol
+	}
+	if activo != nil {
+		newActive = *activo
+	}
+	if err := protegerUltimoAdministrador(ctx, tx, oldRole, oldActive, newRole, newActive); err != nil {
+		return nil, err
+	}
+
 	setClauses := make([]string, 0, 3)
 	args := make([]any, 0, 4)
 
@@ -343,52 +360,25 @@ func authActualizarUsuario(ctx context.Context, db *sql.DB, id string, nombre *s
 	}
 
 	if len(setClauses) == 0 {
+		if err := tx.Commit(); err != nil {
+			return nil, err
+		}
 		return authBuscarUsuarioPorID(ctx, db, id)
 	}
-
 	query := fmt.Sprintf("UPDATE usuarios SET %s WHERE id = ?", strings.Join(setClauses, ", "))
 	args = append(args, id)
 
-	res, err := db.ExecContext(ctx, query, args...)
+	_, err = tx.ExecContext(ctx, query, args...)
 	if err != nil {
 		return nil, fmt.Errorf("error al actualizar usuario: %w", err)
 	}
-
-	afectados, err := res.RowsAffected()
-	if err != nil {
+	if activo != nil && !*activo {
+		if _, err := tx.ExecContext(ctx, "DELETE FROM sesiones WHERE usuario_id = ?", id); err != nil {
+			return nil, fmt.Errorf("error al revocar sesiones del usuario: %w", err)
+		}
+	}
+	if err := tx.Commit(); err != nil {
 		return nil, err
 	}
-	if afectados == 0 {
-		// Validar si existía
-		u, errCheck := authBuscarUsuarioPorID(ctx, db, id)
-		if errCheck != nil {
-			return nil, errCheck
-		}
-		if u == nil {
-			return nil, sql.ErrNoRows
-		}
-	}
-
 	return authBuscarUsuarioPorID(ctx, db, id)
-}
-
-// authEliminarUsuario elimina a un usuario permanentemente.
-func authEliminarUsuario(ctx context.Context, db *sql.DB, id string) error {
-	ctx, cancel := context.WithTimeout(ctx, 3*time.Second)
-	defer cancel()
-
-	res, err := db.ExecContext(ctx, "DELETE FROM usuarios WHERE id = ?", id)
-	if err != nil {
-		return fmt.Errorf("error al eliminar usuario: %w", err)
-	}
-
-	afectados, err := res.RowsAffected()
-	if err != nil {
-		return err
-	}
-	if afectados == 0 {
-		return sql.ErrNoRows
-	}
-
-	return nil
 }

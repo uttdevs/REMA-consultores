@@ -329,14 +329,15 @@ func actualizarUsuarioCore(db *sql.DB) http.HandlerFunc {
 			return
 		}
 
+		r.Body = http.MaxBytesReader(w, r.Body, 1<<14)
+		var in UsuarioActualizarEntrada
+		if err := json.NewDecoder(r.Body).Decode(&in); err != nil && !errors.Is(err, io.EOF) {
+			responderError(w, http.StatusBadRequest, "INVALID_JSON", "Cuerpo JSON inválido o mal formado")
+			return
+		}
+
 		// Reglas de auto-protección del administrador
 		if id == adminActual.ID {
-			r.Body = http.MaxBytesReader(w, r.Body, 1<<14)
-			var in UsuarioActualizarEntrada
-			if err := json.NewDecoder(r.Body).Decode(&in); err != nil && !errors.Is(err, io.EOF) {
-				responderError(w, http.StatusBadRequest, "INVALID_JSON", "Cuerpo JSON inválido o mal formado")
-				return
-			}
 			if in.Activo != nil && !*in.Activo {
 				responderError(w, http.StatusBadRequest, "CANNOT_DEACTIVATE_SELF", "No puedes desactivar tu propia cuenta de administrador")
 				return
@@ -359,13 +360,6 @@ func actualizarUsuarioCore(db *sql.DB) http.HandlerFunc {
 			return
 		}
 
-		r.Body = http.MaxBytesReader(w, r.Body, 1<<14)
-		var in UsuarioActualizarEntrada
-		if err := json.NewDecoder(r.Body).Decode(&in); err != nil && !errors.Is(err, io.EOF) {
-			responderError(w, http.StatusBadRequest, "INVALID_JSON", "Cuerpo JSON inválido o mal formado")
-			return
-		}
-
 		if in.Nombre != nil {
 			nombreLimpio := strings.TrimSpace(*in.Nombre)
 			if utf8.RuneCountInString(nombreLimpio) < 2 || utf8.RuneCountInString(nombreLimpio) > 150 {
@@ -384,13 +378,12 @@ func actualizarUsuarioCore(db *sql.DB) http.HandlerFunc {
 			in.Rol = &rolLimpio
 		}
 
-		// Si se desactiva una cuenta, revocar todas sus sesiones activas de inmediato
-		if in.Activo != nil && !*in.Activo {
-			_ = authEliminarSesionesDeUsuario(r.Context(), db, id)
-		}
-
 		actualizado, err := authActualizarUsuario(r.Context(), db, id, in.Nombre, in.Rol, in.Activo)
 		if err != nil {
+			if errors.Is(err, errUltimoAdministrador) {
+				responderError(w, http.StatusConflict, "LAST_ACTIVE_ADMIN", "No se puede dejar el sistema sin un administrador activo")
+				return
+			}
 			log.Printf("auth: error al actualizar usuario: %v", err)
 			responderError(w, http.StatusInternalServerError, "INTERNAL_ERROR", "Error al actualizar usuario")
 			return
@@ -439,10 +432,14 @@ func eliminarUsuarioCore(db *sql.DB) http.HandlerFunc {
 			return
 		}
 
-		_ = authEliminarSesionesDeUsuario(r.Context(), db, id)
-		if err := authEliminarUsuario(r.Context(), db, id); err != nil {
+		inactive := false
+		if _, err := authActualizarUsuario(r.Context(), db, id, nil, nil, &inactive); err != nil {
+			if errors.Is(err, errUltimoAdministrador) {
+				responderError(w, http.StatusConflict, "LAST_ACTIVE_ADMIN", "No se puede desactivar al último administrador activo")
+				return
+			}
 			log.Printf("auth: error al eliminar usuario: %v", err)
-			responderError(w, http.StatusInternalServerError, "INTERNAL_ERROR", "Error al eliminar usuario")
+			responderError(w, http.StatusInternalServerError, "INTERNAL_ERROR", "Error al desactivar usuario")
 			return
 		}
 
@@ -458,12 +455,10 @@ func eliminarUsuarioHandler(db *sql.DB) http.HandlerFunc {
 
 // RegistrarRutas registra todas las rutas de autenticación y gestión de usuarios (RF-04).
 func RegistrarRutas(mux *http.ServeMux, db *sql.DB) {
-	// Auto-asegurar tablas en la base de datos
-	go func() {
-		if err := authCrearTablasSiNoExisten(context.Background(), db); err != nil {
-			log.Printf("auth: advertencia al verificar tablas: %v", err)
-		}
-	}()
+	// Aplicar migraciones antes de aceptar solicitudes de autenticación o administración.
+	if err := authCrearTablasSiNoExisten(context.Background(), db); err != nil {
+		log.Printf("auth: advertencia al verificar tablas: %v", err)
+	}
 
 	limitador := nuevoAuthLimitador()
 
@@ -499,6 +494,9 @@ func RegistrarRutas(mux *http.ServeMux, db *sql.DB) {
 
 	mux.HandleFunc("DELETE /api/v1/usuarios/{id}", hEliminar)
 	mux.HandleFunc("DELETE /usuarios/{id}", hEliminar)
+
+	// Gestión administrativa ampliada, con perfiles profesionales separados del rol.
+	registrarRutasGestionUsuarios(mux, db)
 }
 
 // Registrar y RegistrarPanel son alias convenientes para RegistrarRutas.

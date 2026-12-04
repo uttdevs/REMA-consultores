@@ -2,7 +2,7 @@ export default defineNuxtRouteMiddleware(async () => {
   if (import.meta.server) return
 
   const auth = useState<{
-    user: { id: string; nombre: string; email: string; rol: 'admin' | 'editor' } | null
+    user: { id: string; nombre: string; email: string; rol: 'admin' | 'editor' | 'empleado' } | null
     checked: boolean
   }>('admin-auth', () => ({ user: null, checked: false }))
 

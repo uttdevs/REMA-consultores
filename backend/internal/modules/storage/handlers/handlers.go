@@ -59,6 +59,14 @@ func userID(r *http.Request) (string, bool) {
 	return u.ID, true
 }
 
+func userRole(r *http.Request) string {
+	u := auth.UsuarioDesdeContexto(r.Context())
+	if u == nil {
+		return ""
+	}
+	return u.Rol
+}
+
 func pathID(r *http.Request) string {
 	if id := r.PathValue("id"); id != "" {
 		return strings.TrimSpace(id)
@@ -78,10 +86,17 @@ func handleServiceError(w http.ResponseWriter, err error) {
 		respondError(w, http.StatusNotFound, "NOT_FOUND", "Recurso no encontrado")
 	case errors.Is(err, services.ErrForbidden):
 		respondError(w, http.StatusForbidden, "FORBIDDEN", "No tienes permisos sobre este recurso")
+	case errors.Is(err, services.ErrFolderNotEmpty):
+		respondError(w, http.StatusConflict, "FOLDER_NOT_EMPTY", "La carpeta contiene archivos o subcarpetas; confirma la eliminación recursiva para borrarlos")
 	case errors.Is(err, services.ErrConflict):
 		respondError(w, http.StatusConflict, "CONFLICT", "La operacion no es valida para el estado actual")
 	case errors.Is(err, services.ErrProvider):
-		log.Printf("storage: error del proveedor de objetos")
+		var diagnostic interface{ SafeDiagnostic() string }
+		if errors.As(err, &diagnostic) {
+			log.Printf("storage: error del proveedor de objetos: %s", diagnostic.SafeDiagnostic())
+		} else {
+			log.Printf("storage: error del proveedor de objetos; diagnóstico no disponible")
+		}
 		respondError(w, http.StatusBadGateway, "STORAGE_PROVIDER_ERROR", "El proveedor de almacenamiento no pudo completar la operacion")
 	default:
 		log.Printf("storage: error interno: %v", err)
