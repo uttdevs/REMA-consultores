@@ -30,6 +30,46 @@ type s3API interface {
 	DeleteObject(context.Context, *s3.DeleteObjectInput, ...func(*s3.Options)) (*s3.DeleteObjectOutput, error)
 }
 
+type operationError struct {
+	operation  string
+	code       string
+	statusCode int
+	cause      error
+}
+
+func (e *operationError) Error() string {
+	return "R2 operation failed (" + e.SafeDiagnostic() + ")"
+}
+
+func (e *operationError) Unwrap() error { return e.cause }
+
+func (e *operationError) SafeDiagnostic() string {
+	if e.statusCode > 0 {
+		return fmt.Sprintf("operation=%s status=%d code=%s", e.operation, e.statusCode, e.code)
+	}
+	return fmt.Sprintf("operation=%s code=%s", e.operation, e.code)
+}
+
+func wrapOperationError(operation string, err error) error {
+	code := "provider_error"
+	var apiErr smithy.APIError
+	if errors.As(err, &apiErr) {
+		switch apiErr.ErrorCode() {
+		case "AccessDenied", "Forbidden", "InvalidAccessKeyId", "SignatureDoesNotMatch",
+			"RequestExpired", "ExpiredToken", "RequestTimeTooSkewed", "InvalidRequest",
+			"NoSuchBucket", "NoSuchKey", "NotFound", "404", "InternalError", "SlowDown",
+			"ServiceUnavailable":
+			code = apiErr.ErrorCode()
+		}
+	}
+	statusCode := 0
+	var responseErr interface{ HTTPStatusCode() int }
+	if errors.As(err, &responseErr) {
+		statusCode = responseErr.HTTPStatusCode()
+	}
+	return &operationError{operation: operation, code: code, statusCode: statusCode, cause: err}
+}
+
 // UnavailableProvider mantiene la API funcional con una respuesta controlada si R2 no esta configurado.
 type UnavailableProvider struct{}
 
@@ -109,7 +149,7 @@ func (p *Provider) GenerateUploadURL(ctx context.Context, key, contentType strin
 		o.Expires = ttl
 	})
 	if err != nil {
-		return "", fmt.Errorf("no se pudo firmar la subida: %w", err)
+		return "", wrapOperationError("presign_put", err)
 	}
 	return out.URL, nil
 }
@@ -123,7 +163,7 @@ func (p *Provider) GenerateDownloadURL(ctx context.Context, key string, ttl time
 		o.Expires = ttl
 	})
 	if err != nil {
-		return "", fmt.Errorf("no se pudo firmar la descarga: %w", err)
+		return "", wrapOperationError("presign_get", err)
 	}
 	return out.URL, nil
 }
@@ -166,7 +206,7 @@ func (p *Provider) GetObjectMetadata(ctx context.Context, key string) (domain.Ob
 				return domain.ObjectMetadata{}, nil
 			}
 		}
-		return domain.ObjectMetadata{}, fmt.Errorf("no se pudo consultar el objeto: %w", err)
+		return domain.ObjectMetadata{}, wrapOperationError("head_object", err)
 	}
 	size := int64(0)
 	if out.ContentLength != nil {
@@ -192,7 +232,14 @@ func (p *Provider) ObjectExists(ctx context.Context, key string) (bool, error) {
 func (p *Provider) DeleteObject(ctx context.Context, key string) error {
 	_, err := p.client.DeleteObject(ctx, &s3.DeleteObjectInput{Bucket: aws.String(p.bucket), Key: aws.String(key)})
 	if err != nil {
-		return fmt.Errorf("no se pudo eliminar el objeto: %w", err)
+		var apiErr smithy.APIError
+		if errors.As(err, &apiErr) {
+			switch apiErr.ErrorCode() {
+			case "NoSuchKey", "NotFound", "404":
+				return nil
+			}
+		}
+		return wrapOperationError("delete_object", err)
 	}
 	return nil
 }

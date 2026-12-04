@@ -1,0 +1,393 @@
+name: REMA integration tests
+
+on:
+  workflow_dispatch:
+    inputs:
+      run_r2_e2e:
+        description: Run R2 and authenticated browser tests against the exclusive test bucket
+        type: boolean
+        required: false
+        default: false
+      confirm_test_bucket:
+        description: Enter I_CONFIRM_THIS_IS_A_TEST_BUCKET only after verifying the bucket
+        type: string
+        required: false
+        default: ''
+
+permissions:
+  contents: read
+
+concurrency:
+  group: rema-integration-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  backend-mariadb:
+    name: Go checks and isolated MariaDB
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    outputs:
+      vet: ${{ steps.go-vet.outcome }}
+      build: ${{ steps.go-build.outcome }}
+      test: ${{ steps.go-test.outcome }}
+      mariadb: ${{ steps.mariadb-ready.outcome }}
+    defaults:
+      run:
+        working-directory: backend
+    services:
+      mariadb:
+        image: mariadb:10.11
+        env:
+          MARIADB_DATABASE: rema_activity_test
+          MARIADB_USER: rema_ci
+          MARIADB_PASSWORD: ci_${{ github.run_id }}_${{ github.run_attempt }}
+          MARIADB_ROOT_PASSWORD: root_ci_${{ github.run_id }}_${{ github.run_attempt }}
+        ports:
+          - 3307:3306
+        options: >-
+          --health-cmd="healthcheck.sh --connect --innodb_initialized"
+          --health-interval=10s
+          --health-timeout=5s
+          --health-retries=10
+    env:
+      STORAGE_ACTIVITY_TEST_DSN: rema_ci:ci_${{ github.run_id }}_${{ github.run_attempt }}@tcp(127.0.0.1:3307)/rema_activity_test?parseTime=true
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+      - name: Set up Go
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: backend/go.mod
+          cache-dependency-path: backend/go.sum
+      - name: Download Go dependencies
+        run: go mod download
+      - name: Wait for isolated MariaDB
+        id: mariadb-ready
+        shell: bash
+        run: |
+          for attempt in {1..30}; do
+            if bash -c '</dev/tcp/127.0.0.1/3307' 2>/dev/null; then
+              echo "MariaDB integration service is accepting connections."
+              exit 0
+            fi
+            sleep 2
+          done
+          echo "MariaDB integration service did not become ready." >&2
+          exit 1
+      - name: Run go vet
+        id: go-vet
+        run: go vet ./... 2>&1 | tee "$RUNNER_TEMP/go-vet.log"
+      - name: Build Go packages
+        id: go-build
+        run: go build ./... 2>&1 | tee "$RUNNER_TEMP/go-build.log"
+      - name: Run Go unit and MariaDB integration tests
+        id: go-test
+        run: go test -v ./... 2>&1 | tee "$RUNNER_TEMP/go-test.log"
+      - name: Upload Go test results
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: go-test-results
+          path: ${{ runner.temp }}/go-*.log
+          if-no-files-found: warn
+          retention-days: 14
+
+  frontend:
+    name: Nuxt checks and existing Playwright suite
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    defaults:
+      run:
+        working-directory: frontend
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+      - name: Set up pnpm
+        uses: pnpm/action-setup@v4
+        with:
+          version: 12.21.0
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: pnpm
+          cache-dependency-path: frontend/pnpm-lock.yaml
+      - name: Install frontend dependencies
+        run: pnpm install --frozen-lockfile
+      - name: Run Nuxt typecheck
+        run: pnpm run typecheck
+      - name: Build Nuxt frontend
+        run: pnpm run build
+      - name: Install Chromium for Playwright
+        run: pnpm exec playwright install --with-deps chromium
+      - name: Run frontend Playwright tests
+        run: pnpm run test:e2e -- --reporter=line,html
+      - name: Upload Playwright results
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: frontend-playwright-results
+          path: |
+            frontend/playwright-report/
+            frontend/test-results/
+          if-no-files-found: warn
+          retention-days: 14
+
+  r2-preflight:
+    name: Check R2 test-only configuration
+    if: ${{ inputs.run_r2_e2e && github.ref == 'refs/heads/main' }}
+    runs-on: ubuntu-latest
+    outputs:
+      ready: ${{ steps.check.outputs.ready }}
+    steps:
+      - name: Validate opt-in, bucket, and credentials without printing values
+        id: check
+        shell: bash
+        env:
+          R2_ACCOUNT_ID: ${{ vars.R2_ACCOUNT_ID }}
+          R2_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
+          R2_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
+          R2_BUCKET_NAME: ${{ vars.R2_BUCKET_NAME }}
+          R2_ENDPOINT: ${{ vars.R2_ENDPOINT }}
+          R2_REGION: ${{ vars.R2_REGION }}
+          R2_INTEGRATION_TEST_ORIGIN: ${{ vars.R2_INTEGRATION_TEST_ORIGIN }}
+          R2_CONFIRMATION: ${{ inputs.confirm_test_bucket }}
+        run: |
+          set -euo pipefail
+          missing=""
+          for name in \
+            R2_ACCOUNT_ID R2_ACCESS_KEY_ID R2_SECRET_ACCESS_KEY \
+            R2_BUCKET_NAME R2_ENDPOINT R2_REGION R2_INTEGRATION_TEST_ORIGIN; do
+            if [[ -z "${!name:-}" ]]; then
+              missing="${missing} ${name}"
+            fi
+          done
+          if [[ -n "$missing" ]]; then
+            echo "ready=false" >> "$GITHUB_OUTPUT"
+            echo "R2/API/browser stage skipped; missing configuration names:${missing}"
+            exit 0
+          fi
+          if [[ "$R2_CONFIRMATION" != "I_CONFIRM_THIS_IS_A_TEST_BUCKET" ]]; then
+            echo "The explicit test-bucket confirmation was not supplied." >&2
+            exit 1
+          fi
+          if [[ ! "$R2_BUCKET_NAME" =~ ^rema-test-[a-z0-9][a-z0-9-]*$ ]]; then
+            echo "Refusing R2 tests: bucket name must match rema-test-*." >&2
+            exit 1
+          fi
+          if [[ "$R2_INTEGRATION_TEST_ORIGIN" != "http://localhost:3000" ]]; then
+            echo "Refusing browser tests: R2 origin must be http://localhost:3000." >&2
+            exit 1
+          fi
+          if [[ "$R2_REGION" != "auto" || "$R2_ENDPOINT" != "https://${R2_ACCOUNT_ID}.r2.cloudflarestorage.com" ]]; then
+            echo "Refusing R2 tests: endpoint or region does not match the configured Cloudflare account." >&2
+            exit 1
+          fi
+          echo "ready=true" >> "$GITHUB_OUTPUT"
+          echo "R2 configuration is present and the test-only safety checks passed."
+
+  r2-api-e2e:
+    name: R2, API, MariaDB, and authenticated browser integration
+    if: ${{ always() && needs.r2-preflight.outputs.ready == 'true' && needs.backend-mariadb.result == 'success' }}
+    needs:
+      - backend-mariadb
+      - frontend
+      - r2-preflight
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    environment: r2-integration
+    outputs:
+      r2: ${{ steps.r2-integration.outcome }}
+      api: ${{ steps.authenticated-e2e.outcome }}
+    defaults:
+      run:
+        working-directory: backend
+    services:
+      mariadb:
+        image: mariadb:10.11
+        env:
+          MARIADB_DATABASE: rema_api_integration_test
+          MARIADB_USER: rema_ci
+          MARIADB_PASSWORD: ci_${{ github.run_id }}_${{ github.run_attempt }}
+          MARIADB_ROOT_PASSWORD: root_ci_${{ github.run_id }}_${{ github.run_attempt }}
+        ports:
+          - 3307:3306
+        options: >-
+          --health-cmd="healthcheck.sh --connect --innodb_initialized"
+          --health-interval=10s
+          --health-timeout=5s
+          --health-retries=10
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+      - name: Set up Go
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: backend/go.mod
+          cache-dependency-path: backend/go.sum
+      - name: Set up pnpm
+        uses: pnpm/action-setup@v4
+        with:
+          version: 12.21.0
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: pnpm
+          cache-dependency-path: frontend/pnpm-lock.yaml
+      - name: Install Go and frontend dependencies
+        run: |
+          go mod download
+          cd ../frontend
+          pnpm install --frozen-lockfile
+          pnpm exec playwright install --with-deps chromium
+      - name: Wait for isolated MariaDB
+        shell: bash
+        run: |
+          for attempt in {1..30}; do
+            if bash -c '</dev/tcp/127.0.0.1/3307' 2>/dev/null; then
+              echo "MariaDB API integration service is accepting connections."
+              exit 0
+            fi
+            sleep 2
+          done
+          echo "MariaDB API integration service did not become ready." >&2
+          exit 1
+      - name: Run R2 round-trip, metadata, SHA-256, delete, and CORS tests
+        id: r2-integration
+        env:
+          R2_INTEGRATION_TESTS: '1'
+          R2_INTEGRATION_TEST_ORIGIN: ${{ vars.R2_INTEGRATION_TEST_ORIGIN }}
+          R2_ACCOUNT_ID: ${{ vars.R2_ACCOUNT_ID }}
+          R2_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
+          R2_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
+          R2_BUCKET_NAME: ${{ vars.R2_BUCKET_NAME }}
+          R2_ENDPOINT: ${{ vars.R2_ENDPOINT }}
+          R2_REGION: ${{ vars.R2_REGION }}
+          R2_TEST_BUCKET_CONFIRMATION: ${{ inputs.confirm_test_bucket }}
+          R2_INTEGRATION_TEST_PREFIX: rema-integration/${{ github.run_id }}/${{ github.run_attempt }}/provider
+        run: go test -v ./internal/modules/storage/providers/cloudflare_r2 -run '^TestR2Integration'
+      - name: Generate ephemeral administrator credentials
+        shell: bash
+        run: |
+          email="rema-ci-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}@example.test"
+          password="Rema-$(openssl rand -hex 24)-ci1!"
+          printf '::add-mask::%s\n' "$password"
+          {
+            printf 'TEST_ADMIN_EMAIL=%s\n' "$email"
+            printf 'TEST_ADMIN_PASSWORD=%s\n' "$password"
+          } >> "$GITHUB_ENV"
+      - name: Start backend against isolated MariaDB and R2 test bucket
+        env:
+          DB_HOST: 127.0.0.1
+          DB_PORT: '3307'
+          DB_NAME: rema_api_integration_test
+          DB_USER: rema_ci
+          DB_PASS: ci_${{ github.run_id }}_${{ github.run_attempt }}
+          PORT: '8080'
+          CORS_ORIGINS: http://localhost:3000
+          ADMIN_INITIAL_EMAIL: ${{ env.TEST_ADMIN_EMAIL }}
+          ADMIN_INITIAL_PASSWORD: ${{ env.TEST_ADMIN_PASSWORD }}
+          R2_ACCOUNT_ID: ${{ vars.R2_ACCOUNT_ID }}
+          R2_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
+          R2_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
+          R2_BUCKET_NAME: ${{ vars.R2_BUCKET_NAME }}
+          R2_ENDPOINT: ${{ vars.R2_ENDPOINT }}
+          R2_REGION: ${{ vars.R2_REGION }}
+          STORAGE_OBJECT_PREFIX: rema-integration/${{ github.run_id }}/${{ github.run_attempt }}/api
+        shell: bash
+        run: |
+          nohup go run ./cmd/api > "$RUNNER_TEMP/rema-api.log" 2>&1 &
+          echo $! > "$RUNNER_TEMP/rema-api.pid"
+          for attempt in {1..60}; do
+            if curl --silent --fail http://127.0.0.1:8080/api/salud > /dev/null; then
+              echo "API health endpoint is ready."
+              exit 0
+            fi
+            sleep 2
+          done
+          echo "API failed to become ready; startup log follows." >&2
+          tail -n 80 "$RUNNER_TEMP/rema-api.log" >&2
+          exit 1
+      - name: Run authenticated storage and activity browser test
+        id: authenticated-e2e
+        working-directory: frontend
+        env:
+          CI: 'true'
+          NUXT_PUBLIC_API_BASE: http://localhost:8080
+          E2E_ADMIN_EMAIL: ${{ env.TEST_ADMIN_EMAIL }}
+          E2E_ADMIN_PASSWORD: ${{ env.TEST_ADMIN_PASSWORD }}
+        run: pnpm run test:e2e -- --reporter=line,html tests/storage-activity.spec.ts
+      - name: Stop backend
+        if: always()
+        shell: bash
+        run: |
+          if [[ -f "$RUNNER_TEMP/rema-api.pid" ]]; then
+            api_pid="$(cat "$RUNNER_TEMP/rema-api.pid")"
+            kill "$api_pid" 2>/dev/null || true
+          fi
+      - name: Upload authenticated browser results
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: r2-api-playwright-results
+          path: |
+            frontend/playwright-report/
+            frontend/test-results/
+          if-no-files-found: warn
+          retention-days: 14
+
+  summary:
+    name: Integration run summary
+    if: always()
+    needs:
+      - backend-mariadb
+      - frontend
+      - r2-preflight
+      - r2-api-e2e
+    runs-on: ubuntu-latest
+    steps:
+      - name: Summarize executed stages
+        env:
+          BACKEND_RESULT: ${{ needs.backend-mariadb.result }}
+          VET_RESULT: ${{ needs.backend-mariadb.outputs.vet }}
+          BUILD_RESULT: ${{ needs.backend-mariadb.outputs.build }}
+          GO_TEST_RESULT: ${{ needs.backend-mariadb.outputs.test }}
+          MARIADB_RESULT: ${{ needs.backend-mariadb.outputs.mariadb }}
+          FRONTEND_RESULT: ${{ needs.frontend.result }}
+          PREFLIGHT_RESULT: ${{ needs.r2-preflight.result }}
+          R2_READY: ${{ needs.r2-preflight.outputs.ready }}
+          R2_JOB_RESULT: ${{ needs.r2-api-e2e.result }}
+          R2_TEST_RESULT: ${{ needs.r2-api-e2e.outputs.r2 }}
+          E2E_RESULT: ${{ needs.r2-api-e2e.outputs.api }}
+          R2_REQUESTED: ${{ inputs.run_r2_e2e }}
+          REF_NAME: ${{ github.ref }}
+        shell: bash
+        run: |
+          {
+            echo "## REMA integration test results"
+            echo
+            echo "| Stage | Result |"
+            echo "| --- | --- |"
+            echo "| Go vet | ${VET_RESULT:-not run} |"
+            echo "| Go build | ${BUILD_RESULT:-not run} |"
+            echo "| Go unit and MariaDB integration tests | ${GO_TEST_RESULT:-not run} |"
+            echo "| MariaDB readiness | ${MARIADB_RESULT:-not run} |"
+            echo "| Nuxt typecheck/build and existing Playwright suite | ${FRONTEND_RESULT:-not run} |"
+            if [[ "$R2_REQUESTED" != "true" ]]; then
+              echo "| R2/API/browser integration | Not requested; opt-in is disabled |"
+            elif [[ "$REF_NAME" != "refs/heads/main" ]]; then
+              echo "| R2/API/browser integration | Blocked; dispatch this workflow from main |"
+            elif [[ "$PREFLIGHT_RESULT" == "failure" ]]; then
+              echo "| R2/API/browser integration | Blocked by test-bucket safety checks |"
+            elif [[ "$PREFLIGHT_RESULT" == "success" && "$R2_READY" == "false" ]]; then
+              echo "| R2/API/browser integration | Skipped; required configuration is missing |"
+            elif [[ "$R2_JOB_RESULT" == "success" ]]; then
+              echo "| R2 round-trip/CORS/metadata/SHA-256/delete | ${R2_TEST_RESULT:-success} |"
+              echo "| Authenticated API and browser upload/activity/delete | ${E2E_RESULT:-success} |"
+            else
+              echo "| R2/API/browser integration | ${R2_JOB_RESULT:-not run} |"
+            fi
+            echo
+            echo "Skipped stages are not reported as passed. See the job logs and artifacts for executed checks."
+          } >> "$GITHUB_STEP_SUMMARY"

@@ -2,7 +2,39 @@ export interface AdminUser {
   id: string
   nombre: string
   email: string
-  rol: 'admin' | 'editor'
+  rol: 'admin' | 'editor' | 'empleado'
+}
+
+export interface ProfessionalProfile {
+  cedula_profesional: string
+  especialidad: string
+  area_practica: string
+  descripcion: string
+  anos_experiencia: number | null
+  fotografia_url: string
+  activo: boolean
+}
+
+export interface ManagedUser extends AdminUser {
+  apellido_paterno: string
+  apellido_materno: string
+  nombre_usuario: string
+  telefono: string
+  activo: boolean
+  es_abogado: boolean
+  perfil_profesional?: ProfessionalProfile
+  creado_en: string
+}
+
+export interface UserStatistics {
+  total: number
+  administradores: number
+  editores: number
+  empleados: number
+  abogados: number
+  no_abogados: number
+  activos: number
+  inactivos: number
 }
 
 export interface StorageFolder {
@@ -29,8 +61,10 @@ export interface StorageFile {
 
 export interface StorageActivity {
   usuario_id: string
+  usuario_nombre: string
   accion: 'subida' | 'descarga' | 'eliminacion'
   archivo_id: string
+  archivo_nombre: string
   fecha: string
 }
 
@@ -73,7 +107,7 @@ export const useAdminApi = () => {
         ...options
       })
     } catch (error: any) {
-      const status = error?.status || error?.response?.status
+      const status = error?.statusCode || error?.status || error?.response?.status
       if (status === 401) {
         await navigateTo('/admin/login')
       }
@@ -90,6 +124,48 @@ export const useAdminApi = () => {
     },
     me() {
       return request<{ user: AdminUser }>('/api/v1/auth/me')
+    },
+    users(params: { page: number; limit: number; q?: string; rol?: string; es_abogado?: string; activo?: string }) {
+      const query = new URLSearchParams()
+      for (const [key, value] of Object.entries(params)) {
+        if (value !== undefined && value !== '') query.set(key, String(value))
+      }
+      return request<{ items: ManagedUser[]; total: number; page: number; stats: UserStatistics }>(
+        `/api/v1/admin/users?${query.toString()}`
+      )
+    },
+    createUser(body: Record<string, unknown>) {
+      return request<ManagedUser>('/api/v1/admin/users', { method: 'POST', body })
+    },
+    updateUser(id: string, body: Record<string, unknown>) {
+      return request<ManagedUser>(`/api/v1/admin/users/${encodeURIComponent(id)}`, { method: 'PATCH', body })
+    },
+    updateUserRole(id: string, rol: AdminUser['rol']) {
+      return request<ManagedUser>(`/api/v1/admin/users/${encodeURIComponent(id)}/role`, {
+        method: 'PATCH',
+        body: { rol }
+      })
+    },
+    updateUserStatus(id: string, activo: boolean) {
+      return request<ManagedUser>(`/api/v1/admin/users/${encodeURIComponent(id)}/status`, {
+        method: 'PATCH',
+        body: { activo }
+      })
+    },
+    professionalProfile(id: string) {
+      return request<ProfessionalProfile>(`/api/v1/admin/users/${encodeURIComponent(id)}/professional-profile`)
+    },
+    updateProfessionalProfile(id: string, body: ProfessionalProfile) {
+      return request<ProfessionalProfile>(`/api/v1/admin/users/${encodeURIComponent(id)}/professional-profile`, {
+        method: 'PUT',
+        body
+      })
+    },
+    resetUserPassword(id: string, password_temporal: string) {
+      return request<{ mensaje: string }>(`/api/v1/admin/users/${encodeURIComponent(id)}/password-reset`, {
+        method: 'POST',
+        body: { password_temporal }
+      })
     },
     logout() {
       return request<void>('/api/v1/auth/logout', { method: 'POST' })
@@ -130,6 +206,9 @@ export const useAdminApi = () => {
     },
     deleteFile(id: string) {
       return request<void>(`/api/v1/storage/archivos/${encodeURIComponent(id)}`, { method: 'DELETE' })
+    },
+    cancelUpload(id: string) {
+      return request<void>(`/api/v1/storage/archivos/${encodeURIComponent(id)}/pendiente`, { method: 'DELETE' })
     },
     deleteFolder(id: string, recursive = false) {
       return request<void>(`/api/v1/storage/carpetas/${encodeURIComponent(id)}${recursive ? '?recursivo=true' : ''}`, {

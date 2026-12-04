@@ -30,18 +30,21 @@ type Archivo struct {
 // ArchivoInterno incluye datos privados necesarios para operar con el proveedor.
 type ArchivoInterno struct {
 	Archivo
-	StorageKey  string
-	Estado      string
-	Proveedor   string
-	EliminadoEn *time.Time
+	StorageKey        string
+	Estado            string
+	EliminacionEstado string
+	Proveedor         string
+	EliminadoEn       *time.Time
 }
 
 // Actividad representa una entrada historica de auditoria.
 type Actividad struct {
-	UsuarioID string    `json:"usuario_id"`
-	Accion    string    `json:"accion"`
-	ArchivoID string    `json:"archivo_id"`
-	Fecha     time.Time `json:"fecha"`
+	UsuarioID     string    `json:"usuario_id"`
+	UsuarioNombre string    `json:"usuario_nombre"`
+	Accion        string    `json:"accion"`
+	ArchivoID     string    `json:"archivo_id"`
+	ArchivoNombre string    `json:"archivo_nombre"`
+	Fecha         time.Time `json:"fecha"`
 }
 
 // ObjectMetadata contiene metadatos obtenidos del proveedor de objetos.

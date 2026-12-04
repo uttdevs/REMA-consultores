@@ -123,14 +123,15 @@ Las rutas existentes y autenticadas que usa el módulo son:
 
 - `POST /api/v1/storage/archivos/solicitar-subida`
 - `POST /api/v1/storage/archivos/{id}/confirmar`
+- `DELETE /api/v1/storage/archivos/{id}/pendiente` (cancela un intento no confirmado; la limpieza final espera la expiración de la URL temporal)
 - `GET /api/v1/storage/archivos/{id}/descargar`
 - `DELETE /api/v1/storage/archivos/{id}`
 
-No uses las credenciales de R2 desde esas llamadas del navegador. La respuesta de solicitud de subida incluye una URL temporal, que debe tratarse como un secreto hasta que expire.
+No uses las credenciales de R2 desde esas llamadas del navegador. La respuesta de solicitud de subida incluye una URL temporal, que debe tratarse como un secreto hasta que expire. La cancelación no puede revocar esa URL: el backend conserva un tombstone, intenta borrar el objeto y repite la eliminación cada cinco minutos durante una hora después del TTL más un minuto de margen antes de retirar el registro.
 
 ## CORS de las subidas directas
 
-R2 tiene una política CORS independiente del CORS del backend Go. El panel actual envía un `PUT` directo a R2 con el encabezado `Content-Type` que se firmó; las descargas usan `GET`. La confirmación `HEAD` y la eliminación se hacen desde el backend, por lo que no requieren esos métodos en CORS del navegador.
+R2 tiene una política CORS independiente del CORS del backend Go. El panel actual envía un `PUT` directo a R2 con el encabezado `Content-Type` que se firmó. La descarga abre una URL `GET` prefirmada como navegación, no mediante `fetch`/XHR, por lo que no requiere `GET` en CORS en el flujo actual. La confirmación `HEAD` y la eliminación se hacen desde el backend y tampoco requieren esos métodos en CORS del navegador.
 
 En el Dashboard abre **R2 > tu bucket > Settings > CORS Policy > Add CORS policy**. Permite solo los orígenes reales del frontend, los métodos que utiliza y el encabezado enviado. Para el desarrollo local de este proyecto:
 
@@ -138,18 +139,28 @@ En el Dashboard abre **R2 > tu bucket > Settings > CORS Policy > Add CORS policy
 [
   {
     "AllowedOrigins": [
-      "http://localhost:3000",
-      "http://127.0.0.1:3000"
+      "http://localhost:3000"
     ],
-    "AllowedMethods": ["GET", "PUT"],
+    "AllowedMethods": ["PUT"],
     "AllowedHeaders": ["Content-Type"],
-    "ExposeHeaders": ["ETag"],
     "MaxAgeSeconds": 3600
   }
 ]
 ```
 
-Agrega el origen HTTPS exacto del frontend de producción cuando lo tengas desplegado; no uses `*`. Guarda la regla. El valor de `Content-Type` del `PUT` debe coincidir con `mime_type` usado al solicitar la URL prefirmada. Una política CORS incorrecta puede bloquear el navegador aunque las credenciales sean válidas y el diagnóstico `HeadBucket` funcione.
+Agrega el origen HTTPS exacto del frontend de producción cuando lo tengas desplegado; no uses `*`. Guarda la regla. El valor de `Content-Type` del `PUT` debe coincidir con `mime_type` usado al solicitar la URL prefirmada. Una política CORS incorrecta puede bloquear el navegador aunque las credenciales sean válidas y el diagnóstico `HeadBucket` funcione; si la UI indica que falló el PUT, revisa la política del bucket y el origen exacto del sitio.
+
+Para comprobar la preflight de navegador sin escribir objetos ni acceder a MySQL, desde `backend\` puedes ejecutar:
+
+```powershell
+$env:R2_INTEGRATION_TESTS='1'
+$env:R2_INTEGRATION_TEST_ORIGIN='http://localhost:3000'
+go test ./internal/modules/storage/providers/cloudflare_r2 -run '^TestR2IntegrationBrowserPUTCORS$' -count=1
+Remove-Item Env:\R2_INTEGRATION_TESTS
+Remove-Item Env:\R2_INTEGRATION_TEST_ORIGIN
+```
+
+Para probar además la firma y el ciclo real de objetos, ejecuta `-run '^TestR2IntegrationObjectRoundTrip$'`; crea dos claves aleatorias temporales, verifica el SHA-256 de las descargas (objeto pequeño y 5 MiB) y las elimina al finalizar. Este ciclo no modifica la base de datos.
 
 ## Pruebas y estado de la conexión
 

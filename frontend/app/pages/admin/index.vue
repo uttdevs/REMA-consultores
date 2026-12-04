@@ -5,7 +5,7 @@ useSeoMeta({ title: 'Panel administrativo | REMA Consultores', robots: 'noindex,
 const api = useAdminApi()
 const auth = useState('admin-auth', () => ({ user: null as AdminUser | null, checked: false }))
 const user = computed(() => auth.value.user)
-const section = ref<'resumen' | 'almacenamiento' | 'articulos' | 'actividad'>('resumen')
+const section = ref<'resumen' | 'almacenamiento' | 'articulos' | 'actividad' | 'usuarios'>('resumen')
 const mobileMenuOpen = ref(false)
 const content = ref<{ carpetas: StorageFolder[]; archivos: StorageFile[] }>({ carpetas: [], archivos: [] })
 const breadcrumbs = ref<{ id: string; nombre: string }[]>([{ id: 'raiz', nombre: 'Raíz' }])
@@ -21,6 +21,7 @@ const uploadFiles = ref<{ file: File; status: 'pendiente' | 'subiendo' | 'confir
 const activeModal = ref<'rename' | 'move' | 'delete-file' | 'delete-folder' | null>(null)
 const selectedFile = ref<StorageFile | null>(null)
 const selectedFolder = ref<StorageFolder | null>(null)
+const confirmRecursiveDelete = ref(false)
 const renameValue = ref('')
 const moveDestination = ref('')
 const activity = ref<StorageActivity[]>([])
@@ -60,7 +61,23 @@ async function loadContent() {
 }
 
 function apiError(error: any, fallback: string) {
-  return error?.data?.error?.message || error?.data?.statusMessage || error?.statusMessage || fallback
+  return error?.data?.error?.message || error?.data?.statusMessage || error?.statusMessage || error?.message || fallback
+}
+
+function errorStatus(error: any): number | undefined {
+  const status = Number(error?.statusCode ?? error?.status ?? error?.response?.status)
+  return Number.isFinite(status) && status > 0 ? status : undefined
+}
+
+function uploadError(error: any, stage: 'preparando' | 'put' | 'confirmando') {
+  const status = errorStatus(error)
+  if (stage === 'confirmando') {
+    if (status === 404) return 'El PUT terminó, pero R2 no encontró el objeto esperado al confirmarlo (HTTP 404).'
+    if (status === 409) return 'El PUT terminó, pero tamaño o MIME del objeto no coincide con lo solicitado (HTTP 409).'
+    if (status === 502) return 'El PUT terminó, pero el backend no pudo verificar el objeto en R2 (HTTP 502).'
+    if (status !== undefined && status >= 500) return `El PUT terminó, pero el backend no pudo completar la confirmación (HTTP ${status}); revisa los registros del API.`
+  }
+  return apiError(error, 'No se pudo completar la subida.')
 }
 
 function enterFolder(folder: StorageFolder) {
@@ -112,20 +129,26 @@ async function uploadSelectedFiles() {
       item.message = 'Supera el límite de 100 MB.'
       continue
     }
+    const contentType = (item.file.type.split(';', 1)[0] || '').trim().toLowerCase()
     const allowedTypes = [
       'application/pdf', 'image/jpeg', 'image/png', 'image/webp', 'text/plain',
       'application/vnd.openxmlformats-officedocument.wordprocessingml.document'
     ]
-    if (!allowedTypes.includes(item.file.type)) {
+    if (!allowedTypes.includes(contentType)) {
       item.status = 'error'
       item.message = 'El tipo de archivo no está permitido.'
       continue
     }
+    let fileId: string | null = null
+    let stage: 'preparando' | 'put' | 'confirmando' = 'preparando'
     try {
-      const response = await api.requestUpload(item.file.name, currentFolderId.value === 'raiz' ? null : currentFolderId.value, item.file.type || 'application/octet-stream', item.file.size)
+      const response = await api.requestUpload(item.file.name, currentFolderId.value === 'raiz' ? null : currentFolderId.value, contentType, item.file.size)
+      fileId = response.archivo_id
+      stage = 'put'
       item.status = 'subiendo'
       item.message = 'Subiendo a R2…'
-      await putToR2(response.url_subida, item.file, item)
+      await putToR2(response.url_subida, item.file, contentType, item)
+      stage = 'confirmando'
       item.status = 'confirmando'
       item.message = 'Verificando subida…'
       await api.confirmUpload(response.archivo_id)
@@ -134,25 +157,41 @@ async function uploadSelectedFiles() {
       item.message = 'Subida completada.'
     } catch (error: any) {
       item.status = 'error'
-      item.message = apiError(error, 'No se pudo completar la subida.')
+      item.message = uploadError(error, stage)
+      if (fileId) {
+        try {
+          await api.cancelUpload(fileId)
+          item.message += ' La cancelación quedó registrada; el backend repetirá la limpieza después de que expire la URL temporal y conservará el registro durante una hora de estabilidad.'
+        } catch (cleanupError: any) {
+          if (errorStatus(cleanupError) === 404) {
+            item.message += ' La API respondió 404 al cancelar; puede estar desactualizada y el intento podría seguir pendiente. Reinicia o actualiza el backend y verifica el almacenamiento.'
+          } else if (errorStatus(cleanupError) === 502) {
+            item.message += ` No se pudo borrar el objeto ahora: ${apiError(cleanupError, 'error de limpieza')}. La cancelación quedó registrada y el backend reintentará después de que expire la URL, durante una hora de estabilidad.`
+          } else {
+            item.message += ` No se pudo limpiar el intento temporal: ${apiError(cleanupError, 'error de limpieza')}`
+          }
+        }
+      }
     }
   }
   await loadContent()
 }
 
-function putToR2(url: string, file: File, item: (typeof uploadFiles.value)[number]) {
+function putToR2(url: string, file: File, contentType: string, item: (typeof uploadFiles.value)[number]) {
   return new Promise<void>((resolve, reject) => {
     const xhr = new XMLHttpRequest()
     xhr.open('PUT', url)
-    xhr.setRequestHeader('Content-Type', file.type || 'application/octet-stream')
+    xhr.setRequestHeader('Content-Type', contentType)
     xhr.upload.onprogress = event => {
       if (event.lengthComputable) item.progress = Math.round((event.loaded / event.total) * 100)
     }
     xhr.onload = () => {
       if (xhr.status >= 200 && xhr.status < 300) resolve()
-      else reject(new Error(`R2 respondió con HTTP ${xhr.status}`))
+      else if (xhr.status === 403) reject(new Error('R2 respondió HTTP 403 (acceso denegado). Comprueba que la URL no haya expirado y que Content-Type coincida con el valor firmado; revisa también los permisos del token.'))
+      else if (xhr.status === 404) reject(new Error('R2 respondió HTTP 404. Comprueba el nombre del bucket y el endpoint configurados en el backend.'))
+      else reject(new Error(`R2 respondió HTTP ${xhr.status} durante el PUT.`))
     }
-    xhr.onerror = () => reject(new Error('No se pudo conectar con el almacenamiento'))
+    xhr.onerror = () => reject(new Error('El navegador no recibió una respuesta HTTP para el PUT. Puede ser una preflight/CORS, DNS, TLS o un problema de red; revisa en DevTools > Network las solicitudes OPTIONS y PUT. Este error por sí solo no confirma que CORS sea la causa.'))
     xhr.send(file)
   })
 }
@@ -230,15 +269,18 @@ async function deleteFile() {
 
 function openDeleteFolder(folder: StorageFolder) {
   selectedFolder.value = folder
+  confirmRecursiveDelete.value = false
   activeModal.value = 'delete-folder'
 }
 
 async function deleteFolder(recursive: boolean) {
   if (!selectedFolder.value) return
+  if (recursive && !confirmRecursiveDelete.value) return
   try {
     await api.deleteFolder(selectedFolder.value.id, recursive)
     activeModal.value = null
     selectedFolder.value = null
+    confirmRecursiveDelete.value = false
     notice.value = 'Carpeta eliminada.'
     await loadContent()
   } catch (error: any) {
@@ -260,7 +302,9 @@ async function loadActivity() {
   }
 }
 
-async function changeSection(next: 'resumen' | 'almacenamiento' | 'articulos' | 'actividad') {
+async function changeSection(next: 'resumen' | 'almacenamiento' | 'articulos' | 'actividad' | 'usuarios') {
+  if (next === 'articulos' && user.value?.rol === 'empleado') return
+  if ((next === 'actividad' || next === 'usuarios') && user.value?.rol !== 'admin') return
   section.value = next
   mobileMenuOpen.value = false
   if (next === 'actividad') await loadActivity()
@@ -397,8 +441,9 @@ function fileIcon(file: StorageFile) {
       <nav class="admin-nav">
         <button type="button" :class="{ active: section === 'resumen' }" @click="changeSection('resumen')"><span>◫</span> Resumen</button>
         <button type="button" :class="{ active: section === 'almacenamiento' }" @click="changeSection('almacenamiento')"><span>▦</span> Almacenamiento</button>
-        <button type="button" :class="{ active: section === 'articulos' }" @click="changeSection('articulos')"><span>▧</span> Gestión de artículos</button>
+        <button v-if="user?.rol !== 'empleado'" type="button" :class="{ active: section === 'articulos' }" @click="changeSection('articulos')"><span>▧</span> Gestión de artículos</button>
         <button v-if="user?.rol === 'admin'" type="button" :class="{ active: section === 'actividad' }" @click="changeSection('actividad')"><span>◷</span> Actividad</button>
+        <button v-if="user?.rol === 'admin'" type="button" :class="{ active: section === 'usuarios' }" @click="changeSection('usuarios')"><span>♙</span> Gestión de usuarios</button>
       </nav>
       <button class="admin-logout" type="button" @click="logout"><span>↪</span> Cerrar sesión</button>
     </aside>
@@ -490,7 +535,7 @@ function fileIcon(file: StorageFile) {
           </div>
         </template>
 
-        <template v-if="section === 'articulos'">
+        <template v-if="section === 'articulos' && user?.rol !== 'empleado'">
           <div class="admin-page-heading">
             <div><p class="eyebrow">CONTENIDO EDITORIAL</p><h1>Gestión de artículos</h1></div>
             <button type="button" class="admin-primary-button" @click="openArticleModal()">＋ Nuevo artículo</button>
@@ -548,7 +593,10 @@ function fileIcon(file: StorageFile) {
               <thead><tr><th>Usuario</th><th>Acción</th><th>Archivo</th><th>Fecha</th></tr></thead>
               <tbody>
                 <tr v-for="(item, index) in activity" :key="`${item.archivo_id}-${index}`">
-                  <td>{{ item.usuario_id }}</td><td><span :class="`activity-${item.accion}`">{{ item.accion }}</span></td><td>{{ item.archivo_id }}</td><td>{{ formatDate(item.fecha) }}</td>
+                  <td class="activity-user-name" :title="`ID: ${item.usuario_id}`">{{ item.usuario_nombre || 'Usuario no disponible' }}</td>
+                  <td><span :class="`activity-${item.accion}`">{{ item.accion }}</span></td>
+                  <td class="activity-file-name" :title="`${item.archivo_nombre || 'Nombre no disponible'} (ID: ${item.archivo_id})`">{{ item.archivo_nombre || 'Nombre no disponible' }}</td>
+                  <td>{{ formatDate(item.fecha) }}</td>
                 </tr>
               </tbody>
             </table>
@@ -559,6 +607,8 @@ function fileIcon(file: StorageFile) {
             <button type="button" :disabled="activityPage * 50 >= activityTotal" @click="activityPage++; loadActivity()">Siguiente</button>
           </div>
         </template>
+
+        <AdminUsers v-if="section === 'usuarios' && user?.rol === 'admin'" />
       </main>
     </div>
 
@@ -676,8 +726,9 @@ function fileIcon(file: StorageFile) {
         </template>
         <template v-else-if="activeModal === 'delete-folder'">
           <div class="admin-modal-head"><h2>Eliminar carpeta</h2><button type="button" @click="activeModal = null">×</button></div>
-          <p>Si la carpeta contiene archivos o subcarpetas, la eliminación recursiva eliminará todo su contenido.</p>
-          <div class="admin-modal-actions"><button type="button" class="admin-secondary-button" @click="activeModal = null">Cancelar</button><button type="button" class="admin-primary-button" @click="deleteFolder(false)">Eliminar si está vacía</button><button type="button" class="admin-danger-button" @click="deleteFolder(true)">Eliminar recursivamente</button></div>
+          <p>Si eliges la eliminación recursiva, se borrarán permanentemente todos los archivos y subcarpetas de <strong>{{ selectedFolder?.nombre }}</strong>.</p>
+          <label class="recursive-delete-confirmation"><input v-model="confirmRecursiveDelete" type="checkbox"><span>Confirmo que deseo eliminar todo el contenido de esta carpeta.</span></label>
+          <div class="admin-modal-actions"><button type="button" class="admin-secondary-button" @click="activeModal = null">Cancelar</button><button type="button" class="admin-primary-button" @click="deleteFolder(false)">Eliminar si está vacía</button><button type="button" class="admin-danger-button" :disabled="!confirmRecursiveDelete" @click="deleteFolder(true)">Eliminar recursivamente</button></div>
         </template>
       </section>
     </div>

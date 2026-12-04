@@ -19,6 +19,7 @@ type Config struct {
 	BucketName      string
 	Endpoint        string
 	Region          string
+	ObjectKeyPrefix string
 	UploadTTL       time.Duration
 	DownloadTTL     time.Duration
 	MaxFileBytes    int64
@@ -66,6 +67,11 @@ func fromLookup(lookup func(string) (string, bool)) (Config, error) {
 	if err := validarEndpoint(cfg.AccountID, cfg.Endpoint); err != nil {
 		return cfg, err
 	}
+	objectKeyPrefix, err := storageObjectKeyPrefix(lookup)
+	if err != nil {
+		return cfg, err
+	}
+	cfg.ObjectKeyPrefix = objectKeyPrefix
 	uploadTTL, err := durationEnv(lookup, "R2_PRESIGNED_UPLOAD_TTL_SECONDS", 900)
 	if err != nil {
 		return cfg, err
@@ -84,6 +90,19 @@ func fromLookup(lookup func(string) (string, bool)) (Config, error) {
 	}
 	cfg.AllowedMIME = mimeListEnv(lookup, "STORAGE_ALLOWED_MIME", "application/pdf,image/jpeg,image/png,image/webp,text/plain,application/vnd.openxmlformats-officedocument.wordprocessingml.document")
 	return cfg, nil
+}
+
+func storageObjectKeyPrefix(lookup func(string) (string, bool)) (string, error) {
+	prefix := envOrDefault(lookup, "STORAGE_OBJECT_PREFIX", "private")
+	if strings.HasPrefix(prefix, "/") || strings.HasSuffix(prefix, "/") || strings.ContainsAny(prefix, "\\\x00") {
+		return "", fmt.Errorf("STORAGE_OBJECT_PREFIX debe ser una ruta relativa válida")
+	}
+	for _, segment := range strings.Split(prefix, "/") {
+		if segment == "" || segment == "." || segment == ".." {
+			return "", fmt.Errorf("STORAGE_OBJECT_PREFIX debe ser una ruta relativa válida")
+		}
+	}
+	return prefix, nil
 }
 
 func validarEndpoint(accountID, endpoint string) error {

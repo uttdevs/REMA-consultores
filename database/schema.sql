@@ -37,15 +37,39 @@ CREATE TABLE IF NOT EXISTS mensajes_contacto (
 CREATE TABLE IF NOT EXISTS usuarios (
     id CHAR(36) NOT NULL PRIMARY KEY,
     nombre VARCHAR(150) NOT NULL,
+    apellido_paterno VARCHAR(100) NULL,
+    apellido_materno VARCHAR(100) NULL,
     email VARCHAR(191) NOT NULL UNIQUE,
+    nombre_usuario VARCHAR(80) NULL,
+    telefono VARCHAR(20) NULL,
     password_hash VARCHAR(255) NOT NULL,
     rol ENUM('admin', 'editor', 'empleado') NOT NULL DEFAULT 'editor',
     activo TINYINT(1) NOT NULL DEFAULT 1,
+    es_abogado TINYINT(1) NOT NULL DEFAULT 0,
     creado_en DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
     actualizado_en DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
+    UNIQUE INDEX uq_usuarios_nombre_usuario (nombre_usuario),
     INDEX idx_usuarios_rol (rol),
     INDEX idx_usuarios_activo (activo),
     INDEX idx_usuarios_creado (creado_en)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
+
+-- La profesión y sus datos no afectan los permisos definidos por usuarios.rol.
+CREATE TABLE IF NOT EXISTS perfiles_profesionales (
+    usuario_id CHAR(36) NOT NULL PRIMARY KEY,
+    cedula_profesional VARCHAR(50) NOT NULL,
+    especialidad VARCHAR(150) NOT NULL,
+    area_practica VARCHAR(150) NOT NULL,
+    descripcion TEXT NULL,
+    anos_experiencia SMALLINT UNSIGNED NULL,
+    fotografia_url VARCHAR(1024) NULL,
+    activo TINYINT(1) NOT NULL DEFAULT 1,
+    creado_en TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    actualizado_en TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
+    UNIQUE INDEX uq_perfiles_profesionales_cedula (cedula_profesional),
+    INDEX idx_perfiles_profesionales_activo (activo),
+    CONSTRAINT fk_perfiles_profesionales_usuario
+        FOREIGN KEY (usuario_id) REFERENCES usuarios(id) ON DELETE RESTRICT
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
 
 -- ---------------------------------------------------------------------

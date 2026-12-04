@@ -8,6 +8,8 @@ import (
 	"strings"
 	"time"
 
+	mysqlDriver "github.com/go-sql-driver/mysql"
+
 	"rema-backend/internal/modules/storage/domain"
 )
 
@@ -60,8 +62,10 @@ func (r *MySQLRepository) CreateTables(ctx context.Context) error {
 		`CREATE TABLE IF NOT EXISTS storage_actividad (
 			id BIGINT UNSIGNED NOT NULL AUTO_INCREMENT,
 			usuario_id CHAR(36) NOT NULL,
+			usuario_nombre VARCHAR(512) NULL,
 			accion ENUM('subida','descarga','eliminacion') NOT NULL,
 			archivo_id CHAR(36) NOT NULL,
+			archivo_nombre VARCHAR(255) NULL,
 			fecha DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
 			PRIMARY KEY (id),
 			INDEX idx_storage_actividad_usuario (usuario_id),
@@ -106,18 +110,21 @@ func (r *MySQLRepository) GetFolder(ctx context.Context, id string) (*domain.Car
 }
 
 // ListContent consulta carpetas y archivos visibles dentro de una carpeta.
-func (r *MySQLRepository) ListContent(ctx context.Context, folderID *string) ([]domain.Carpeta, []domain.Archivo, error) {
-	where := "c.carpeta_padre_id IS NULL"
-	args := []any{}
+func (r *MySQLRepository) ListContent(ctx context.Context, folderID, ownerID *string) ([]domain.Carpeta, []domain.Archivo, error) {
+	folderWhere := "c.carpeta_padre_id IS NULL"
+	folderArgs := []any{}
 	if folderID != nil {
-		where = "c.carpeta_padre_id=?"
-		args = append(args, *folderID)
+		folderWhere = "c.carpeta_padre_id=?"
+		folderArgs = append(folderArgs, *folderID)
 	}
-	rows, err := r.db.QueryContext(ctx, `SELECT c.id,c.nombre,c.carpeta_padre_id,c.subido_por,c.creado_en FROM storage_carpetas c WHERE `+where+` ORDER BY c.nombre`, args...)
+	if ownerID != nil {
+		folderWhere += " AND c.subido_por=?"
+		folderArgs = append(folderArgs, *ownerID)
+	}
+	rows, err := r.db.QueryContext(ctx, `SELECT c.id,c.nombre,c.carpeta_padre_id,c.subido_por,c.creado_en FROM storage_carpetas c WHERE `+folderWhere+` ORDER BY c.nombre`, folderArgs...)
 	if err != nil {
 		return nil, nil, err
 	}
-	defer rows.Close()
 	folders := make([]domain.Carpeta, 0)
 	for rows.Next() {
 		var f domain.Carpeta
@@ -131,18 +138,28 @@ func (r *MySQLRepository) ListContent(ctx context.Context, folderID *string) ([]
 		f.Tipo = "carpeta"
 		folders = append(folders, f)
 	}
-
-	where = "f.carpeta_padre_id IS NULL"
-	args = []any{}
-	if folderID != nil {
-		where = "f.carpeta_padre_id=?"
-		args = append(args, *folderID)
+	if err := rows.Err(); err != nil {
+		rows.Close()
+		return nil, nil, err
 	}
-	rows, err = r.db.QueryContext(ctx, `SELECT f.id,f.nombre,f.carpeta_padre_id,f.tamano_bytes,f.mime_type,f.subido_por,f.creado_en FROM storage_archivos f WHERE `+where+` AND f.estado<>? ORDER BY f.nombre`, append(args, "eliminado")...)
+	if err := rows.Close(); err != nil {
+		return nil, nil, err
+	}
+
+	fileWhere := "f.carpeta_padre_id IS NULL AND f.estado='disponible' AND COALESCE(f.eliminacion_estado,'')<>'pendiente'"
+	fileArgs := []any{}
+	if folderID != nil {
+		fileWhere = "f.carpeta_padre_id=? AND f.estado='disponible' AND COALESCE(f.eliminacion_estado,'')<>'pendiente'"
+		fileArgs = append(fileArgs, *folderID)
+	}
+	if ownerID != nil {
+		fileWhere += " AND f.subido_por=?"
+		fileArgs = append(fileArgs, *ownerID)
+	}
+	rows, err = r.db.QueryContext(ctx, `SELECT f.id,f.nombre,f.carpeta_padre_id,f.tamano_bytes,f.mime_type,f.subido_por,f.creado_en FROM storage_archivos f WHERE `+fileWhere+` ORDER BY f.nombre`, fileArgs...)
 	if err != nil {
 		return nil, nil, err
 	}
-	defer rows.Close()
 	files := make([]domain.Archivo, 0)
 	for rows.Next() {
 		var f domain.Archivo
@@ -164,6 +181,13 @@ func (r *MySQLRepository) ListContent(ctx context.Context, folderID *string) ([]
 		f.Tipo = "archivo"
 		files = append(files, f)
 	}
+	if err := rows.Err(); err != nil {
+		rows.Close()
+		return nil, nil, err
+	}
+	if err := rows.Close(); err != nil {
+		return nil, nil, err
+	}
 	return folders, files, nil
 }
 
@@ -172,7 +196,7 @@ func (r *MySQLRepository) ListAvailableFiles(ctx context.Context) ([]domain.Arch
 	rows, err := r.db.QueryContext(ctx,
 		`SELECT id,nombre,carpeta_padre_id,tamano_bytes,mime_type,subido_por,creado_en
 		 FROM storage_archivos
-		 WHERE estado='disponible'
+		 WHERE estado='disponible' AND COALESCE(eliminacion_estado,'')<>'pendiente'
 		 ORDER BY creado_en DESC`)
 	if err != nil {
 		return nil, err
@@ -200,6 +224,9 @@ func (r *MySQLRepository) ListAvailableFiles(ctx context.Context) ([]domain.Arch
 		file.Tipo = "archivo"
 		files = append(files, file)
 	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
 	return files, nil
 }
 
@@ -211,16 +238,142 @@ func (r *MySQLRepository) CreateFile(ctx context.Context, file *domain.ArchivoIn
 	return err
 }
 
+// DeletePendingFile compensa una subida que no pudo obtener su URL prefirmada.
+func (r *MySQLRepository) DeletePendingFile(ctx context.Context, id string) error {
+	_, err := r.db.ExecContext(ctx, `DELETE FROM storage_archivos WHERE id=? AND estado='pendiente'`, id)
+	return err
+}
+
+// BeginPendingUploadCancellation conserva el registro hasta que expire la URL PUT prefirmada.
+func (r *MySQLRepository) BeginPendingUploadCancellation(ctx context.Context, usuarioID, id string, fecha time.Time) error {
+	result, err := r.db.ExecContext(ctx,
+		`UPDATE storage_archivos SET estado='eliminado',eliminado_en=?,eliminacion_estado='pendiente',eliminacion_error=NULL
+		 WHERE id=? AND subido_por=? AND estado='pendiente'`,
+		fecha, id, usuarioID)
+	if err != nil {
+		return err
+	}
+	affected, err := result.RowsAffected()
+	if err != nil {
+		return err
+	}
+	if affected > 0 {
+		return nil
+	}
+
+	var state, owner string
+	var deletionState sql.NullString
+	err = r.db.QueryRowContext(ctx,
+		`SELECT estado,subido_por,eliminacion_estado FROM storage_archivos WHERE id=?`, id).
+		Scan(&state, &owner, &deletionState)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	if owner == usuarioID && state == "eliminado" && deletionState.Valid && deletionState.String == "pendiente" {
+		return nil
+	}
+	return ErrFileNotPending
+}
+
+// ListExpiredPendingUploadCleanup obtiene subidas pendientes expiradas y cancelaciones por reintentar.
+func (r *MySQLRepository) ListExpiredPendingUploadCleanup(ctx context.Context, cutoff, retryCutoff time.Time) ([]domain.ArchivoInterno, error) {
+	rows, err := r.db.QueryContext(ctx,
+		`SELECT id,nombre,carpeta_padre_id,tamano_bytes,mime_type,subido_por,storage_key,proveedor,estado,eliminacion_estado,creado_en,eliminado_en
+		 FROM storage_archivos
+		 WHERE (estado='pendiente' AND creado_en<=?)
+		    OR (estado='eliminado' AND eliminacion_estado='pendiente' AND creado_en<=?
+		        AND (eliminado_en IS NULL OR eliminado_en<=?))
+		 ORDER BY COALESCE(eliminado_en,creado_en) ASC LIMIT 100`, cutoff, cutoff, retryCutoff)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	files := make([]domain.ArchivoInterno, 0)
+	for rows.Next() {
+		var file domain.ArchivoInterno
+		var parent sql.NullString
+		var size sql.NullInt64
+		var mime sql.NullString
+		var deletionState sql.NullString
+		var deleted sql.NullTime
+		if err := rows.Scan(&file.ID, &file.Nombre, &parent, &size, &mime, &file.SubidoPor, &file.StorageKey, &file.Proveedor, &file.Estado, &deletionState, &file.CreadoEn, &deleted); err != nil {
+			return nil, err
+		}
+		if parent.Valid {
+			file.CarpetaPadreID = &parent.String
+		}
+		if size.Valid {
+			file.TamanoBytes = &size.Int64
+		}
+		if mime.Valid {
+			file.MIMEType = &mime.String
+		}
+		if deletionState.Valid {
+			file.EliminacionEstado = deletionState.String
+		}
+		if deleted.Valid {
+			file.EliminadoEn = &deleted.Time
+		}
+		files = append(files, file)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return files, nil
+}
+
+func (r *MySQLRepository) MarkPendingUploadCancellationError(ctx context.Context, id, diagnostic string, attemptedAt time.Time) error {
+	_, err := r.db.ExecContext(ctx,
+		`UPDATE storage_archivos SET eliminacion_error=?,eliminado_en=? WHERE id=? AND estado='eliminado' AND eliminacion_estado='pendiente'`,
+		diagnostic, attemptedAt, id)
+	return err
+}
+
+func (r *MySQLRepository) MarkPendingUploadCancellationAttempt(ctx context.Context, id string, attemptedAt time.Time) error {
+	_, err := r.db.ExecContext(ctx,
+		`UPDATE storage_archivos SET eliminacion_error=NULL,eliminado_en=? WHERE id=? AND estado='eliminado' AND eliminacion_estado='pendiente'`,
+		attemptedAt, id)
+	return err
+}
+
+func (r *MySQLRepository) CompletePendingUploadCancellation(ctx context.Context, id string) error {
+	result, err := r.db.ExecContext(ctx,
+		`DELETE FROM storage_archivos WHERE id=? AND estado='eliminado' AND eliminacion_estado='pendiente'`, id)
+	if err != nil {
+		return err
+	}
+	affected, err := result.RowsAffected()
+	if err != nil {
+		return err
+	}
+	if affected > 0 {
+		return nil
+	}
+	var exists bool
+	if err := r.db.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM storage_archivos WHERE id=?)`, id).Scan(&exists); err != nil {
+		return err
+	}
+	if exists {
+		return ErrFileNotDeletable
+	}
+	return nil
+}
+
 // GetFile obtiene metadatos internos por identificador.
 func (r *MySQLRepository) GetFile(ctx context.Context, id string) (*domain.ArchivoInterno, error) {
 	row := r.db.QueryRowContext(ctx,
-		`SELECT id,nombre,carpeta_padre_id,tamano_bytes,mime_type,subido_por,storage_key,proveedor,estado,creado_en,eliminado_en FROM storage_archivos WHERE id=?`, id)
+		`SELECT id,nombre,carpeta_padre_id,tamano_bytes,mime_type,subido_por,storage_key,proveedor,estado,eliminacion_estado,creado_en,eliminado_en FROM storage_archivos WHERE id=?`, id)
 	var f domain.ArchivoInterno
 	var parent sql.NullString
 	var size sql.NullInt64
 	var mime sql.NullString
+	var deletionState sql.NullString
 	var deleted sql.NullTime
-	if err := row.Scan(&f.ID, &f.Nombre, &parent, &size, &mime, &f.SubidoPor, &f.StorageKey, &f.Proveedor, &f.Estado, &f.CreadoEn, &deleted); err != nil {
+	if err := row.Scan(&f.ID, &f.Nombre, &parent, &size, &mime, &f.SubidoPor, &f.StorageKey, &f.Proveedor, &f.Estado, &deletionState, &f.CreadoEn, &deleted); err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
 			return nil, nil
 		}
@@ -235,17 +388,126 @@ func (r *MySQLRepository) GetFile(ctx context.Context, id string) (*domain.Archi
 	if mime.Valid {
 		f.MIMEType = &mime.String
 	}
+	if deletionState.Valid {
+		f.EliminacionEstado = deletionState.String
+	}
 	if deleted.Valid {
 		f.EliminadoEn = &deleted.Time
 	}
+
 	f.Tipo = "archivo"
 	return &f, nil
 }
 
-// MarkFileAvailable cambia un archivo pendiente a disponible tras la comprobacion HEAD.
-func (r *MySQLRepository) MarkFileAvailable(ctx context.Context, id string) error {
-	_, err := r.db.ExecContext(ctx, `UPDATE storage_archivos SET estado='disponible' WHERE id=? AND estado='pendiente'`, id)
+// BeginFileDeletion deja un estado recuperable antes de modificar el objeto remoto.
+func (r *MySQLRepository) BeginFileDeletion(ctx context.Context, id string) error {
+	result, err := r.db.ExecContext(ctx,
+		`UPDATE storage_archivos SET eliminacion_estado='pendiente',eliminacion_error=NULL WHERE id=? AND estado='disponible'`, id)
+	if err != nil {
+		return err
+	}
+	affected, err := result.RowsAffected()
+	if err != nil {
+		return err
+	}
+	if affected > 0 {
+		return nil
+	}
+
+	var state string
+	err = r.db.QueryRowContext(ctx, `SELECT estado FROM storage_archivos WHERE id=?`, id).Scan(&state)
+	if errors.Is(err, sql.ErrNoRows) || (err == nil && state == "eliminado") {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	if state != "disponible" {
+		return ErrFileNotDeletable
+	}
+	return nil
+}
+
+// MarkFileDeletionError conserva el fallo con un diagnóstico previamente sanitizado.
+func (r *MySQLRepository) MarkFileDeletionError(ctx context.Context, id, diagnostic string) error {
+	_, err := r.db.ExecContext(ctx,
+		`UPDATE storage_archivos SET eliminacion_estado='fallido',eliminacion_error=? WHERE id=? AND estado='disponible' AND eliminacion_estado='pendiente'`,
+		diagnostic, id)
 	return err
+}
+
+// CompleteFileDeletion actualiza el archivo y registra su actividad atómicamente.
+func (r *MySQLRepository) CompleteFileDeletion(ctx context.Context, usuarioID, id string, fecha time.Time) error {
+	tx, err := r.db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+
+	var state, fileName string
+	var pendingState sql.NullString
+	err = tx.QueryRowContext(ctx,
+		`SELECT estado,eliminacion_estado,nombre FROM storage_archivos WHERE id=? FOR UPDATE`, id).
+		Scan(&state, &pendingState, &fileName)
+	if errors.Is(err, sql.ErrNoRows) {
+		return ErrFileNotDeletable
+	}
+	if err != nil {
+		return err
+	}
+	if state == "eliminado" {
+		return tx.Commit()
+	}
+	if state != "disponible" || !pendingState.Valid || pendingState.String != "pendiente" {
+		return ErrFileNotDeletable
+	}
+	if _, err := tx.ExecContext(ctx,
+		`UPDATE storage_archivos SET estado='eliminado',eliminado_en=?,eliminacion_estado='completado',eliminacion_error=NULL WHERE id=?`,
+		fecha, id); err != nil {
+		return err
+	}
+	if err := insertActivity(ctx, tx, usuarioID, "eliminacion", id, fileName, fecha); err != nil {
+		return err
+	}
+	return tx.Commit()
+}
+
+// ConfirmFileUpload actualiza el archivo y registra su actividad en una sola transaccion.
+func (r *MySQLRepository) ConfirmFileUpload(ctx context.Context, usuarioID, id string, fecha time.Time) error {
+	tx, err := r.db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+
+	result, err := tx.ExecContext(ctx, `UPDATE storage_archivos SET estado='disponible' WHERE id=? AND subido_por=? AND estado='pendiente'`, id, usuarioID)
+	if err != nil {
+		return err
+	}
+	affected, err := result.RowsAffected()
+	if err != nil {
+		return err
+	}
+	if affected == 0 {
+		var state string
+		err := tx.QueryRowContext(ctx, `SELECT estado FROM storage_archivos WHERE id=? AND subido_por=? FOR UPDATE`, id, usuarioID).Scan(&state)
+		if errors.Is(err, sql.ErrNoRows) || (err == nil && state != "disponible") {
+			return ErrFileNotPending
+		}
+		if err != nil {
+			return err
+		}
+		return tx.Commit()
+	}
+
+	var fileName string
+	if err := tx.QueryRowContext(ctx, `SELECT nombre FROM storage_archivos WHERE id=? AND subido_por=?`, id, usuarioID).Scan(&fileName); err != nil {
+		return err
+	}
+	if err := insertActivity(ctx, tx, usuarioID, "subida", id, fileName, fecha); err != nil {
+		return err
+	}
+	return tx.Commit()
 }
 
 // UpdateFile renombra o mueve un archivo sin modificar su clave interna.
@@ -272,15 +534,9 @@ func (r *MySQLRepository) UpdateFile(ctx context.Context, id string, name *strin
 	return r.GetFile(ctx, id)
 }
 
-// SoftDeleteFile registra el archivo como eliminado despues de una eliminacion exitosa en el proveedor.
-func (r *MySQLRepository) SoftDeleteFile(ctx context.Context, id string) error {
-	_, err := r.db.ExecContext(ctx, `UPDATE storage_archivos SET estado='eliminado',eliminado_en=NOW(),eliminacion_estado='completado',eliminacion_error=NULL WHERE id=?`, id)
-	return err
-}
-
 // ListFilesInFolder retorna archivos no eliminados de una carpeta.
 func (r *MySQLRepository) ListFilesInFolder(ctx context.Context, folderID *string) ([]domain.ArchivoInterno, error) {
-	query := `SELECT id,nombre,carpeta_padre_id,tamano_bytes,mime_type,subido_por,storage_key,proveedor,estado,creado_en,eliminado_en FROM storage_archivos WHERE estado<>?`
+	query := `SELECT id,nombre,carpeta_padre_id,tamano_bytes,mime_type,subido_por,storage_key,proveedor,estado,eliminacion_estado,creado_en,eliminado_en FROM storage_archivos WHERE estado<>?`
 	args := []any{"eliminado"}
 	if folderID == nil {
 		query += ` AND carpeta_padre_id IS NULL`
@@ -299,8 +555,9 @@ func (r *MySQLRepository) ListFilesInFolder(ctx context.Context, folderID *strin
 		var parent sql.NullString
 		var size sql.NullInt64
 		var mime sql.NullString
+		var deletionState sql.NullString
 		var deleted sql.NullTime
-		if err := rows.Scan(&f.ID, &f.Nombre, &parent, &size, &mime, &f.SubidoPor, &f.StorageKey, &f.Proveedor, &f.Estado, &f.CreadoEn, &deleted); err != nil {
+		if err := rows.Scan(&f.ID, &f.Nombre, &parent, &size, &mime, &f.SubidoPor, &f.StorageKey, &f.Proveedor, &f.Estado, &deletionState, &f.CreadoEn, &deleted); err != nil {
 			return nil, err
 		}
 		if parent.Valid {
@@ -312,10 +569,16 @@ func (r *MySQLRepository) ListFilesInFolder(ctx context.Context, folderID *strin
 		if mime.Valid {
 			f.MIMEType = &mime.String
 		}
+		if deletionState.Valid {
+			f.EliminacionEstado = deletionState.String
+		}
 		if deleted.Valid {
 			f.EliminadoEn = &deleted.Time
 		}
 		files = append(files, f)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
 	}
 	return files, nil
 }
@@ -355,30 +618,53 @@ func (r *MySQLRepository) ListFolderDescendants(ctx context.Context, rootID stri
 	return result, nil
 }
 
-// DeleteFolder elimina una carpeta; el borrado recursivo ya fue aplicado por el servicio.
-func (r *MySQLRepository) DeleteFolder(ctx context.Context, id string, recursive bool) error {
-	if !recursive {
-		result, err := r.db.ExecContext(ctx, `DELETE FROM storage_carpetas WHERE id=?`, id)
-		if err != nil {
-			return err
-		}
-		n, _ := result.RowsAffected()
-		if n == 0 {
-			return sql.ErrNoRows
-		}
-		return nil
+// DeleteFolder desvincula metadatos ya eliminados y borra la carpeta en una transaccion.
+func (r *MySQLRepository) DeleteFolder(ctx context.Context, id string, _ bool) error {
+	tx, err := r.db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
 	}
-	_, err := r.db.ExecContext(ctx, `DELETE FROM storage_carpetas WHERE id=?`, id)
-	return err
+	defer tx.Rollback()
+
+	var hasContents bool
+	if err := tx.QueryRowContext(ctx, `
+		SELECT EXISTS(SELECT 1 FROM storage_carpetas WHERE carpeta_padre_id=?)
+			OR EXISTS(SELECT 1 FROM storage_archivos WHERE carpeta_padre_id=? AND estado<>'eliminado')`,
+		id, id).Scan(&hasContents); err != nil {
+		return err
+	}
+	if hasContents {
+		return ErrFolderNotEmpty
+	}
+
+	if _, err := tx.ExecContext(ctx,
+		`UPDATE storage_archivos SET carpeta_padre_id=NULL WHERE carpeta_padre_id=? AND estado='eliminado'`, id); err != nil {
+		return err
+	}
+	result, err := tx.ExecContext(ctx, `DELETE FROM storage_carpetas WHERE id=?`, id)
+	if err != nil {
+		var mysqlErr *mysqlDriver.MySQLError
+		if errors.As(err, &mysqlErr) && mysqlErr.Number == 1451 {
+			return ErrFolderNotEmpty
+		}
+		return err
+	}
+	n, err := result.RowsAffected()
+	if err != nil {
+		return err
+	}
+	if n == 0 {
+		return sql.ErrNoRows
+	}
+	return tx.Commit()
 }
 
-// RegisterActivity registra subida, descarga o eliminacion sin almacenar URLs.
-func (r *MySQLRepository) RegisterActivity(ctx context.Context, usuarioID, accion, archivoID string, fecha time.Time) error {
+// RegisterActivity registra una actividad con los nombres disponibles al momento del evento.
+func (r *MySQLRepository) RegisterActivity(ctx context.Context, usuarioID, accion, archivoID, archivoNombre string, fecha time.Time) error {
 	if accion != "subida" && accion != "descarga" && accion != "eliminacion" {
 		return fmt.Errorf("tipo de actividad invalido")
 	}
-	_, err := r.db.ExecContext(ctx, `INSERT INTO storage_actividad (usuario_id,accion,archivo_id,fecha) VALUES (?,?,?,?)`, usuarioID, accion, archivoID, fecha)
-	return err
+	return insertActivity(ctx, r.db, usuarioID, accion, archivoID, archivoNombre, fecha)
 }
 
 // ListActivity aplica filtros parametrizados y paginacion.
@@ -386,11 +672,11 @@ func (r *MySQLRepository) ListActivity(ctx context.Context, usuarioID, tipo stri
 	conditions := make([]string, 0)
 	args := make([]any, 0)
 	if usuarioID != "" {
-		conditions = append(conditions, "usuario_id=?")
+		conditions = append(conditions, "a.usuario_id=?")
 		args = append(args, usuarioID)
 	}
 	if tipo != "" {
-		conditions = append(conditions, "accion=?")
+		conditions = append(conditions, "a.accion=?")
 		args = append(args, tipo)
 	}
 	where := ""
@@ -398,12 +684,45 @@ func (r *MySQLRepository) ListActivity(ctx context.Context, usuarioID, tipo stri
 		where = " WHERE " + strings.Join(conditions, " AND ")
 	}
 	var total int64
-	if err := r.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM storage_actividad`+where, args...).Scan(&total); err != nil {
+	if err := r.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM storage_actividad AS a`+where, args...).Scan(&total); err != nil {
 		return nil, 0, err
 	}
 	offset := (page - 1) * limit
 	queryArgs := append(append([]any{}, args...), limit, offset)
-	rows, err := r.db.QueryContext(ctx, `SELECT usuario_id,accion,archivo_id,fecha FROM storage_actividad`+where+` ORDER BY fecha DESC LIMIT ? OFFSET ?`, queryArgs...)
+	rows, err := r.db.QueryContext(ctx, `SELECT
+		a.usuario_id,
+		CASE
+			WHEN NULLIF(TRIM(a.usuario_nombre), '') IS NOT NULL
+				AND TRIM(a.usuario_nombre) NOT IN ('Usuario no disponible', 'Nombre no disponible')
+			THEN a.usuario_nombre
+			ELSE COALESCE(
+				NULLIF(TRIM(CONCAT_WS(
+					' ',
+					NULLIF(TRIM(u.nombre), ''),
+					NULLIF(TRIM(u.apellido_paterno), ''),
+					NULLIF(TRIM(u.apellido_materno), '')
+				)), ''),
+				'Usuario no disponible'
+			)
+		END,
+		a.accion,
+		a.archivo_id,
+		CASE
+			WHEN NULLIF(TRIM(a.archivo_nombre), '') IS NOT NULL
+				AND TRIM(a.archivo_nombre) NOT IN ('Nombre no disponible', 'Archivo eliminado (nombre no disponible)')
+			THEN a.archivo_nombre
+			ELSE COALESCE(
+				NULLIF(TRIM(f.nombre), ''),
+				CASE
+					WHEN a.accion = 'eliminacion' THEN 'Archivo eliminado (nombre no disponible)'
+					ELSE 'Nombre no disponible'
+				END
+			)
+		END,
+		a.fecha
+	FROM storage_actividad AS a
+	LEFT JOIN usuarios AS u ON u.id = a.usuario_id
+	LEFT JOIN storage_archivos AS f ON f.id = a.archivo_id`+where+` ORDER BY a.fecha DESC LIMIT ? OFFSET ?`, queryArgs...)
 	if err != nil {
 		return nil, 0, err
 	}
@@ -411,10 +730,61 @@ func (r *MySQLRepository) ListActivity(ctx context.Context, usuarioID, tipo stri
 	items := make([]domain.Actividad, 0)
 	for rows.Next() {
 		var item domain.Actividad
-		if err := rows.Scan(&item.UsuarioID, &item.Accion, &item.ArchivoID, &item.Fecha); err != nil {
+		if err := rows.Scan(&item.UsuarioID, &item.UsuarioNombre, &item.Accion, &item.ArchivoID, &item.ArchivoNombre, &item.Fecha); err != nil {
 			return nil, 0, err
 		}
 		items = append(items, item)
 	}
+	if err := rows.Err(); err != nil {
+		return nil, 0, err
+	}
 	return items, total, nil
+}
+
+type activitySQLExecutor interface {
+	QueryRowContext(context.Context, string, ...any) *sql.Row
+	ExecContext(context.Context, string, ...any) (sql.Result, error)
+}
+
+func insertActivity(ctx context.Context, executor activitySQLExecutor, usuarioID, accion, archivoID, archivoNombre string, fecha time.Time) error {
+	var nombre, apellidoPaterno, apellidoMaterno sql.NullString
+	if err := executor.QueryRowContext(ctx,
+		`SELECT nombre,apellido_paterno,apellido_materno FROM usuarios WHERE id=?`, usuarioID).
+		Scan(&nombre, &apellidoPaterno, &apellidoMaterno); err != nil {
+		return fmt.Errorf("no se pudo obtener el nombre del usuario de actividad: %w", err)
+	}
+	usuarioNombre := activityUserDisplayName(nombre.String, apellidoPaterno.String, apellidoMaterno.String)
+	if usuarioNombre == "Nombre no disponible" {
+		return fmt.Errorf("no se puede registrar actividad: el usuario no tiene nombre descriptivo")
+	}
+	if strings.TrimSpace(archivoNombre) == "" {
+		return fmt.Errorf("no se puede registrar actividad: no se obtuvo el nombre original del archivo")
+	}
+	_, err := executor.ExecContext(ctx,
+		`INSERT INTO storage_actividad (usuario_id,usuario_nombre,accion,archivo_id,archivo_nombre,fecha) VALUES (?,?,?,?,?,?)`,
+		usuarioID, usuarioNombre, accion, archivoID, archivoNombre, fecha)
+	return err
+}
+
+func activityUserDisplayName(nombre, apellidoPaterno, apellidoMaterno string) string {
+	parts := make([]string, 0, 3)
+	for _, part := range []string{nombre, apellidoPaterno, apellidoMaterno} {
+		if part = strings.TrimSpace(part); part != "" {
+			parts = append(parts, part)
+		}
+	}
+	if len(parts) == 0 {
+		return "Nombre no disponible"
+	}
+	return strings.Join(parts, " ")
+}
+
+func activityFileDisplayName(accion, archivoNombre string) string {
+	if strings.TrimSpace(archivoNombre) != "" {
+		return archivoNombre
+	}
+	if accion == "eliminacion" {
+		return "Archivo eliminado (nombre no disponible)"
+	}
+	return "Nombre no disponible"
 }

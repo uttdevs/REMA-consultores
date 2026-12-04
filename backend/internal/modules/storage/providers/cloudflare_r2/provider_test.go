@@ -3,6 +3,7 @@ package cloudflare_r2
 import (
 	"context"
 	"errors"
+	"net/http"
 	"net/url"
 	"strings"
 	"testing"
@@ -10,6 +11,7 @@ import (
 
 	"github.com/aws/aws-sdk-go-v2/service/s3"
 	"github.com/aws/smithy-go"
+	smithyhttp "github.com/aws/smithy-go/transport/http"
 )
 
 const (
@@ -20,7 +22,9 @@ const (
 
 type mockS3API struct {
 	headBucketErr error
+	deleteErr     error
 	bucket        string
+	deleteCalls   int
 }
 
 func (m *mockS3API) HeadBucket(_ context.Context, input *s3.HeadBucketInput, _ ...func(*s3.Options)) (*s3.HeadBucketOutput, error) {
@@ -34,8 +38,9 @@ func (*mockS3API) HeadObject(context.Context, *s3.HeadObjectInput, ...func(*s3.O
 	return &s3.HeadObjectOutput{}, nil
 }
 
-func (*mockS3API) DeleteObject(context.Context, *s3.DeleteObjectInput, ...func(*s3.Options)) (*s3.DeleteObjectOutput, error) {
-	return &s3.DeleteObjectOutput{}, nil
+func (m *mockS3API) DeleteObject(context.Context, *s3.DeleteObjectInput, ...func(*s3.Options)) (*s3.DeleteObjectOutput, error) {
+	m.deleteCalls++
+	return &s3.DeleteObjectOutput{}, m.deleteErr
 }
 
 type mockAPIError string
@@ -115,6 +120,42 @@ func TestCheckConnectionReportsOnlySanitizedResults(t *testing.T) {
 				t.Fatalf("error de diagnóstico no sanitizado: %v", err)
 			}
 		})
+	}
+}
+
+func TestDeleteObjectTreatsOnlyMissingObjectCodesAsSuccess(t *testing.T) {
+	for _, code := range []string{"NoSuchKey", "NotFound", "404"} {
+		t.Run(code, func(t *testing.T) {
+			client := &mockS3API{deleteErr: mockAPIError(code)}
+			provider := &Provider{client: client, bucket: "rema-private"}
+			if err := provider.DeleteObject(context.Background(), "private/u1/missing"); err != nil {
+				t.Fatalf("el objeto inexistente debe ser idempotente: %v", err)
+			}
+			if client.deleteCalls != 1 {
+				t.Fatalf("se esperaba una llamada DELETE, recibidas %d", client.deleteCalls)
+			}
+		})
+	}
+
+	client := &mockS3API{deleteErr: mockAPIError("NoSuchBucket")}
+	provider := &Provider{client: client, bucket: "rema-private"}
+	if err := provider.DeleteObject(context.Background(), "private/u1/file"); err == nil {
+		t.Fatal("NoSuchBucket no debe ocultarse como una eliminación idempotente")
+	}
+}
+
+func TestOperationErrorShowsSafeHTTPDiagnostic(t *testing.T) {
+	cause := &smithyhttp.ResponseError{
+		Response: &smithyhttp.Response{Response: &http.Response{StatusCode: http.StatusForbidden}},
+		Err:      errors.New(testSecret),
+	}
+	err := wrapOperationError("put_object", cause)
+	diagnostic, ok := err.(interface{ SafeDiagnostic() string })
+	if !ok {
+		t.Fatal("el error no expone diagnóstico seguro")
+	}
+	if got := diagnostic.SafeDiagnostic(); !strings.Contains(got, "status=403") || strings.Contains(got, testSecret) {
+		t.Fatalf("diagnóstico inesperado o no sanitizado: %s", got)
 	}
 }
 

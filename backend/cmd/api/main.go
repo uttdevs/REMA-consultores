@@ -51,6 +51,7 @@ func main() {
 	auth.RegistrarRutas(mux, db)
 	storageCfg, err := storageconfig.FromEnv()
 	var storageProvider storageproviders.StorageProvider = &storager2.UnavailableProvider{}
+	storageProviderReady := false
 	if err != nil {
 		log.Printf("storage: Cloudflare R2 no configurado o invalido; el modulo respondera con STORAGE_PROVIDER_ERROR: %v", err)
 	} else {
@@ -58,17 +59,41 @@ func main() {
 		if err != nil {
 			log.Printf("storage: no se pudo inicializar R2: %v", err)
 			storageProvider = &storager2.UnavailableProvider{}
+		} else {
+			storageProviderReady = true
 		}
 	}
 	storageRepo := storagerepositories.NewMySQL(db)
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	storageTablesReady := true
 	if err := storageRepo.CreateTables(ctx); err != nil {
 		log.Printf("storage: advertencia al crear/verificar tablas: %v", err)
+		storageTablesReady = false
 	}
 	cancel()
 	storageService := storageservices.New(storageRepo, storageProvider, storageCfg)
 	storagehandlers.RegisterRoutes(mux, db, storageService)
 	articles.RegisterRoutes(mux, db, storageService)
+	cleanupCtx, cancelStorageCleanup := context.WithCancel(context.Background())
+	defer cancelStorageCleanup()
+	if storageProviderReady && storageTablesReady {
+		go func() {
+			ticker := time.NewTicker(time.Minute)
+			defer ticker.Stop()
+			for {
+				select {
+				case <-cleanupCtx.Done():
+					return
+				case <-ticker.C:
+					cleanupRunCtx, cancel := context.WithTimeout(cleanupCtx, 30*time.Second)
+					if err := storageService.CleanupExpiredPendingUploads(cleanupRunCtx); err != nil {
+						log.Printf("storage: no se pudo completar limpieza de subidas canceladas: %v", err)
+					}
+					cancel()
+				}
+			}
+		}()
+	}
 	// chatbot.RegistrarRutas(mux, db)
 	// blog.RegistrarRutas(mux, db)
 	// nube.RegistrarRutas(mux, db)
@@ -87,6 +112,7 @@ func main() {
 	signal.Notify(salir, os.Interrupt, syscall.SIGTERM)
 	go func() {
 		<-salir
+		cancelStorageCleanup()
 		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 		defer cancel()
 		srv.Shutdown(ctx)

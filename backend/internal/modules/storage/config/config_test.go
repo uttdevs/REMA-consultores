@@ -26,6 +26,29 @@ func TestFromLookupDefaultsAndValidatesR2Config(t *testing.T) {
 	if cfg.Region != "auto" || cfg.UploadTTL != 15*time.Minute || cfg.DownloadTTL != 15*time.Minute {
 		t.Fatalf("valores R2 predeterminados inesperados: %#v", cfg)
 	}
+	if cfg.ObjectKeyPrefix != "private" {
+		t.Fatalf("prefijo de clave predeterminado inesperado: %q", cfg.ObjectKeyPrefix)
+	}
+}
+
+func TestFromLookupSupportsSafeStorageObjectPrefix(t *testing.T) {
+	values := map[string]string{
+		"R2_ACCOUNT_ID":         "0123456789abcdef0123456789abcdef",
+		"R2_ACCESS_KEY_ID":      "EXAMPLEACCESSKEY",
+		"R2_SECRET_ACCESS_KEY":  "example-secret-value",
+		"R2_BUCKET_NAME":        "rema-private",
+		"STORAGE_OBJECT_PREFIX": "rema-integration/123/1/api",
+	}
+	cfg, err := fromLookup(func(key string) (string, bool) {
+		value, ok := values[key]
+		return value, ok
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.ObjectKeyPrefix != values["STORAGE_OBJECT_PREFIX"] {
+		t.Fatalf("prefijo de clave inesperado: %q", cfg.ObjectKeyPrefix)
+	}
 }
 
 func TestFromLookupRejectsIncompleteAndInvalidR2Config(t *testing.T) {
@@ -48,6 +71,10 @@ func TestFromLookupRejectsIncompleteAndInvalidR2Config(t *testing.T) {
 		{name: "duration below minimum", change: func(values map[string]string) { values["R2_PRESIGNED_DOWNLOAD_TTL_SECONDS"] = "59" }},
 		{name: "duration above maximum", change: func(values map[string]string) { values["R2_PRESIGNED_DOWNLOAD_TTL_SECONDS"] = "604801" }},
 		{name: "empty bucket", change: func(values map[string]string) { values["R2_BUCKET_NAME"] = "" }},
+		{name: "absolute storage prefix", change: func(values map[string]string) { values["STORAGE_OBJECT_PREFIX"] = "/private" }},
+		{name: "parent storage prefix", change: func(values map[string]string) { values["STORAGE_OBJECT_PREFIX"] = "private/../other" }},
+		{name: "empty storage prefix segment", change: func(values map[string]string) { values["STORAGE_OBJECT_PREFIX"] = "private//other" }},
+		{name: "backslash storage prefix", change: func(values map[string]string) { values["STORAGE_OBJECT_PREFIX"] = "private\\other" }},
 	}
 	for _, test := range tests {
 		t.Run(test.name, func(t *testing.T) {

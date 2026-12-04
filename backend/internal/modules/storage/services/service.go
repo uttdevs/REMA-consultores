@@ -13,6 +13,7 @@ import (
 
 	"github.com/google/uuid"
 
+	"rema-backend/internal/auth"
 	"rema-backend/internal/modules/storage/config"
 	"rema-backend/internal/modules/storage/domain"
 	"rema-backend/internal/modules/storage/providers"
@@ -28,6 +29,8 @@ var (
 	ErrForbidden = errors.New("prohibido")
 	// ErrConflict indica que una operacion contradice el estado actual.
 	ErrConflict = errors.New("conflicto")
+	// ErrFolderNotEmpty indica que una carpeta conserva archivos o subcarpetas.
+	ErrFolderNotEmpty = errors.New("carpeta no vacia")
 	// ErrProvider indica un fallo comunicandose con el proveedor de objetos.
 	ErrProvider = errors.New("proveedor")
 )
@@ -45,7 +48,10 @@ func New(repo repositories.StorageRepository, provider providers.StorageProvider
 }
 
 // CreateFolder valida y crea una carpeta debajo de un padre existente.
-func (s *Service) CreateFolder(ctx context.Context, usuarioID, nombre string, parentID *string) (*domain.Carpeta, error) {
+func (s *Service) CreateFolder(ctx context.Context, usuarioID, rol, nombre string, parentID *string) (*domain.Carpeta, error) {
+	if !validStorageRole(rol) {
+		return nil, ErrForbidden
+	}
 	nombre = strings.TrimSpace(nombre)
 	if err := validateName(nombre, 255); err != nil {
 		return nil, ErrValidation
@@ -55,7 +61,7 @@ func (s *Service) CreateFolder(ctx context.Context, usuarioID, nombre string, pa
 		if err != nil {
 			return nil, err
 		}
-		if parent == nil {
+		if parent == nil || !canAccessOwner(rol, usuarioID, parent.SubidoPor) {
 			return nil, ErrNotFound
 		}
 	}
@@ -70,19 +76,22 @@ func (s *Service) CreateFolder(ctx context.Context, usuarioID, nombre string, pa
 }
 
 // ListContent consulta el contenido de raiz o de una carpeta existente.
-func (s *Service) ListContent(ctx context.Context, folderID string) ([]domain.Carpeta, []domain.Archivo, error) {
+func (s *Service) ListContent(ctx context.Context, usuarioID, rol, folderID string) ([]domain.Carpeta, []domain.Archivo, error) {
+	if !validStorageRole(rol) {
+		return nil, nil, ErrForbidden
+	}
 	var parent *string
 	if folderID != "raiz" {
 		folder, err := s.repo.GetFolder(ctx, folderID)
 		if err != nil {
 			return nil, nil, err
 		}
-		if folder == nil {
+		if folder == nil || !canAccessOwner(rol, usuarioID, folder.SubidoPor) {
 			return nil, nil, ErrNotFound
 		}
 		parent = &folderID
 	}
-	return s.repo.ListContent(ctx, parent)
+	return s.repo.ListContent(ctx, parent, ownerFilter(rol, usuarioID))
 }
 
 // ListAvailableFiles permite al panel seleccionar archivos existentes en R2.
@@ -97,18 +106,21 @@ func (s *Service) PublicDownloadURL(ctx context.Context, fileID string) (string,
 	if err != nil {
 		return "", err
 	}
-	if file == nil || file.Estado != "disponible" {
+	if file == nil || file.Estado != "disponible" || file.EliminacionEstado == "pendiente" {
 		return "", ErrNotFound
 	}
 	url, err := s.provider.GenerateDownloadURL(ctx, file.StorageKey, s.config.DownloadTTL)
 	if err != nil {
-		return "", fmt.Errorf("%w: %v", ErrProvider, err)
+		return "", fmt.Errorf("%w: %w", ErrProvider, err)
 	}
 	return url, nil
 }
 
 // RequestUpload registra el archivo pendiente y genera una URL PUT temporal.
-func (s *Service) RequestUpload(ctx context.Context, usuarioID, nombre string, parentID *string, contentType string, size int64) (*domain.ArchivoInterno, string, error) {
+func (s *Service) RequestUpload(ctx context.Context, usuarioID, rol, nombre string, parentID *string, contentType string, size int64) (*domain.ArchivoInterno, string, error) {
+	if !validStorageRole(rol) {
+		return nil, "", ErrForbidden
+	}
 	nombre = strings.TrimSpace(nombre)
 	if err := validateName(nombre, 255); err != nil {
 		return nil, "", ErrValidation
@@ -129,12 +141,16 @@ func (s *Service) RequestUpload(ctx context.Context, usuarioID, nombre string, p
 		if err != nil {
 			return nil, "", err
 		}
-		if parent == nil {
+		if parent == nil || !canAccessOwner(rol, usuarioID, parent.SubidoPor) {
 			return nil, "", ErrNotFound
 		}
 	}
 	fileID := uuid.NewString()
-	key := "private/" + usuarioID + "/" + fileID
+	objectPrefix := strings.TrimSpace(s.config.ObjectKeyPrefix)
+	if objectPrefix == "" {
+		objectPrefix = "private"
+	}
+	key := objectPrefix + "/" + usuarioID + "/" + fileID
 	file := &domain.ArchivoInterno{
 		Archivo: domain.Archivo{
 			ID: fileID, Nombre: nombre, Tipo: "archivo", CarpetaPadreID: parentID,
@@ -147,13 +163,19 @@ func (s *Service) RequestUpload(ctx context.Context, usuarioID, nombre string, p
 	}
 	url, err := s.provider.GenerateUploadURL(ctx, key, mediaType, s.config.UploadTTL)
 	if err != nil {
-		return nil, "", fmt.Errorf("%w: %v", ErrProvider, err)
+		if cleanupErr := s.repo.DeletePendingFile(ctx, file.ID); cleanupErr != nil {
+			return nil, "", fmt.Errorf("%w: no se pudo limpiar el registro pendiente tras fallar la firma: %v", ErrProvider, cleanupErr)
+		}
+		return nil, "", fmt.Errorf("%w: %w", ErrProvider, err)
 	}
 	return file, url, nil
 }
 
 // ConfirmUpload comprueba HEAD y solo marca disponible si el tamaño y MIME coinciden.
-func (s *Service) ConfirmUpload(ctx context.Context, usuarioID, fileID string) (*domain.ArchivoInterno, error) {
+func (s *Service) ConfirmUpload(ctx context.Context, usuarioID, rol, fileID string) (*domain.ArchivoInterno, error) {
+	if !validStorageRole(rol) {
+		return nil, ErrForbidden
+	}
 	file, err := s.repo.GetFile(ctx, fileID)
 	if err != nil {
 		return nil, err
@@ -172,7 +194,7 @@ func (s *Service) ConfirmUpload(ctx context.Context, usuarioID, fileID string) (
 	}
 	meta, err := s.provider.GetObjectMetadata(ctx, file.StorageKey)
 	if err != nil {
-		return nil, fmt.Errorf("%w: %v", ErrProvider, err)
+		return nil, fmt.Errorf("%w: %w", ErrProvider, err)
 	}
 	if !meta.Exists {
 		return nil, ErrNotFound
@@ -189,10 +211,10 @@ func (s *Service) ConfirmUpload(ctx context.Context, usuarioID, fileID string) (
 			return nil, ErrConflict
 		}
 	}
-	if err := s.repo.MarkFileAvailable(ctx, file.ID); err != nil {
-		return nil, err
-	}
-	if err := s.repo.RegisterActivity(ctx, usuarioID, "subida", file.ID, time.Now()); err != nil {
+	if err := s.repo.ConfirmFileUpload(ctx, usuarioID, file.ID, time.Now()); err != nil {
+		if errors.Is(err, repositories.ErrFileNotPending) {
+			return nil, ErrConflict
+		}
 		return nil, err
 	}
 	file.Estado = "disponible"
@@ -200,7 +222,7 @@ func (s *Service) ConfirmUpload(ctx context.Context, usuarioID, fileID string) (
 }
 
 // DownloadURL genera una GET firmada solo para archivos disponibles.
-func (s *Service) DownloadURL(ctx context.Context, usuarioID, fileID string) (string, error) {
+func (s *Service) DownloadURL(ctx context.Context, usuarioID, rol, fileID string) (string, error) {
 	file, err := s.repo.GetFile(ctx, fileID)
 	if err != nil {
 		return "", err
@@ -208,21 +230,24 @@ func (s *Service) DownloadURL(ctx context.Context, usuarioID, fileID string) (st
 	if file == nil {
 		return "", ErrNotFound
 	}
-	if file.Estado != "disponible" {
+	if !canAccessOwner(rol, usuarioID, file.SubidoPor) {
+		return "", ErrForbidden
+	}
+	if file.Estado != "disponible" || file.EliminacionEstado == "pendiente" {
 		return "", ErrConflict
 	}
 	url, err := s.provider.GenerateDownloadURL(ctx, file.StorageKey, s.config.DownloadTTL)
 	if err != nil {
-		return "", fmt.Errorf("%w: %v", ErrProvider, err)
+		return "", fmt.Errorf("%w: %w", ErrProvider, err)
 	}
-	if err := s.repo.RegisterActivity(ctx, usuarioID, "descarga", file.ID, time.Now()); err != nil {
+	if err := s.repo.RegisterActivity(ctx, usuarioID, "descarga", file.ID, file.Nombre, time.Now()); err != nil {
 		return "", err
 	}
 	return url, nil
 }
 
 // UpdateFile renombra y/o mueve un archivo sin tocar su storage_key.
-func (s *Service) UpdateFile(ctx context.Context, usuarioID, fileID string, name *string, parentID *string, moveToRoot bool) (*domain.ArchivoInterno, error) {
+func (s *Service) UpdateFile(ctx context.Context, usuarioID, rol, fileID string, name *string, parentID *string, moveToRoot bool) (*domain.ArchivoInterno, error) {
 	file, err := s.repo.GetFile(ctx, fileID)
 	if err != nil {
 		return nil, err
@@ -230,7 +255,10 @@ func (s *Service) UpdateFile(ctx context.Context, usuarioID, fileID string, name
 	if file == nil {
 		return nil, ErrNotFound
 	}
-	if file.Estado == "eliminado" {
+	if !canAccessOwner(rol, usuarioID, file.SubidoPor) {
+		return nil, ErrForbidden
+	}
+	if file.Estado != "disponible" || file.EliminacionEstado == "pendiente" {
 		return nil, ErrConflict
 	}
 	if name != nil {
@@ -247,7 +275,7 @@ func (s *Service) UpdateFile(ctx context.Context, usuarioID, fileID string, name
 		if err != nil {
 			return nil, err
 		}
-		if folder == nil {
+		if folder == nil || !canAccessOwner(rol, usuarioID, folder.SubidoPor) {
 			return nil, ErrNotFound
 		}
 	}
@@ -255,7 +283,7 @@ func (s *Service) UpdateFile(ctx context.Context, usuarioID, fileID string, name
 }
 
 // DeleteFile elimina primero el objeto y despues marca el registro como eliminado.
-func (s *Service) DeleteFile(ctx context.Context, usuarioID, fileID string) error {
+func (s *Service) DeleteFile(ctx context.Context, usuarioID, rol, fileID string) error {
 	file, err := s.repo.GetFile(ctx, fileID)
 	if err != nil {
 		return err
@@ -263,20 +291,100 @@ func (s *Service) DeleteFile(ctx context.Context, usuarioID, fileID string) erro
 	if file == nil {
 		return nil
 	}
+	if !canAccessOwner(rol, usuarioID, file.SubidoPor) {
+		return ErrForbidden
+	}
 	if file.Estado == "eliminado" {
 		return nil
 	}
-	if err := s.provider.DeleteObject(ctx, file.StorageKey); err != nil {
-		return fmt.Errorf("%w: %v", ErrProvider, err)
+	if file.Estado != "disponible" {
+		return ErrConflict
 	}
-	if err := s.repo.SoftDeleteFile(ctx, file.ID); err != nil {
+	return s.deleteObjectAndRecord(ctx, usuarioID, file)
+}
+
+// CancelUpload cancela la subida y conserva un tombstone hasta que expire la URL prefirmada.
+func (s *Service) CancelUpload(ctx context.Context, usuarioID, rol, fileID string) error {
+	file, err := s.repo.GetFile(ctx, fileID)
+	if err != nil {
 		return err
 	}
-	return s.repo.RegisterActivity(ctx, usuarioID, "eliminacion", file.ID, time.Now())
+	if file == nil {
+		return nil
+	}
+	if !canAccessOwner(rol, usuarioID, file.SubidoPor) {
+		return ErrForbidden
+	}
+	if file.Estado == "eliminado" && file.EliminacionEstado == "pendiente" {
+		return nil
+	}
+	if file.Estado != "pendiente" {
+		return ErrConflict
+	}
+	if err := s.repo.BeginPendingUploadCancellation(ctx, usuarioID, file.ID, time.Now()); err != nil {
+		if errors.Is(err, repositories.ErrFileNotPending) {
+			return ErrConflict
+		}
+		return err
+	}
+	if err := s.provider.DeleteObject(ctx, file.StorageKey); err != nil {
+		diagnostic := safeDeletionDiagnostic(err)
+		if statusErr := s.repo.MarkPendingUploadCancellationError(ctx, file.ID, diagnostic, time.Now()); statusErr != nil {
+			return fmt.Errorf("%w: %w; no se pudo registrar el fallo de limpieza: %v", ErrProvider, err, statusErr)
+		}
+		return fmt.Errorf("%w: %w", ErrProvider, err)
+	}
+	return nil
+}
+
+// CleanupExpiredPendingUploads elimina subidas pendientes expiradas y reintenta cancelaciones.
+func (s *Service) CleanupExpiredPendingUploads(ctx context.Context) error {
+	if s.config.UploadTTL <= 0 {
+		return fmt.Errorf("duracion de URL de subida invalida")
+	}
+	now := time.Now()
+	cutoff := now.Add(-(s.config.UploadTTL + time.Minute))
+	retryCutoff := now.Add(-5 * time.Minute)
+	files, err := s.repo.ListExpiredPendingUploadCleanup(ctx, cutoff, retryCutoff)
+	if err != nil {
+		return err
+	}
+	var cleanupErrors []error
+	for _, file := range files {
+		if file.Estado == "pendiente" {
+			if err := s.repo.BeginPendingUploadCancellation(ctx, file.SubidoPor, file.ID, now); err != nil {
+				if errors.Is(err, repositories.ErrFileNotPending) {
+					continue
+				}
+				cleanupErrors = append(cleanupErrors, fmt.Errorf("registro de cancelación de %s: %w", file.ID, err))
+				continue
+			}
+		}
+		if err := s.provider.DeleteObject(ctx, file.StorageKey); err != nil {
+			diagnostic := safeDeletionDiagnostic(err)
+			if statusErr := s.repo.MarkPendingUploadCancellationError(ctx, file.ID, diagnostic, time.Now()); statusErr != nil {
+				cleanupErrors = append(cleanupErrors, fmt.Errorf("limpieza de %s: %w; no se pudo guardar el error: %v", file.ID, err, statusErr))
+			} else {
+				cleanupErrors = append(cleanupErrors, fmt.Errorf("limpieza de %s: %w", file.ID, err))
+			}
+			continue
+		}
+		finalCleanupAt := file.CreadoEn.Add(s.config.UploadTTL + time.Minute + time.Hour)
+		if now.Before(finalCleanupAt) {
+			if err := s.repo.MarkPendingUploadCancellationAttempt(ctx, file.ID, now); err != nil {
+				cleanupErrors = append(cleanupErrors, fmt.Errorf("registro de limpieza de %s: %w", file.ID, err))
+			}
+			continue
+		}
+		if err := s.repo.CompletePendingUploadCancellation(ctx, file.ID); err != nil {
+			cleanupErrors = append(cleanupErrors, fmt.Errorf("finalizacion de limpieza de %s: %w", file.ID, err))
+		}
+	}
+	return errors.Join(cleanupErrors...)
 }
 
 // DeleteFolder elimina una carpeta vacia o, con recursivo=true, todos sus objetos y subcarpetas.
-func (s *Service) DeleteFolder(ctx context.Context, usuarioID, folderID string, recursive bool) error {
+func (s *Service) DeleteFolder(ctx context.Context, usuarioID, rol, folderID string, recursive bool) error {
 	folder, err := s.repo.GetFolder(ctx, folderID)
 	if err != nil {
 		return err
@@ -284,15 +392,21 @@ func (s *Service) DeleteFolder(ctx context.Context, usuarioID, folderID string, 
 	if folder == nil {
 		return nil
 	}
+	if !canAccessOwner(rol, usuarioID, folder.SubidoPor) {
+		return ErrForbidden
+	}
 	if !recursive {
-		childrenFolders, childrenFiles, err := s.repo.ListContent(ctx, &folderID)
+		childrenFolders, childrenFiles, err := s.repo.ListContent(ctx, &folderID, ownerFilter(rol, usuarioID))
 		if err != nil {
 			return err
 		}
 		if len(childrenFolders) > 0 || len(childrenFiles) > 0 {
-			return ErrConflict
+			return ErrFolderNotEmpty
 		}
 		if err := s.repo.DeleteFolder(ctx, folderID, false); err != nil {
+			if errors.Is(err, repositories.ErrFolderNotEmpty) {
+				return ErrFolderNotEmpty
+			}
 			return err
 		}
 		return nil
@@ -302,6 +416,27 @@ func (s *Service) DeleteFolder(ctx context.Context, usuarioID, folderID string, 
 		return err
 	}
 	folders := append([]domain.Carpeta{*folder}, descendants...)
+	if rol == auth.RolEmpleado {
+		for _, child := range descendants {
+			if child.SubidoPor != usuarioID {
+				return ErrForbidden
+			}
+		}
+	}
+	for i := range folders {
+		files, err := s.repo.ListFilesInFolder(ctx, &folders[i].ID)
+		if err != nil {
+			return err
+		}
+		for _, file := range files {
+			if !canAccessOwner(rol, usuarioID, file.SubidoPor) {
+				return ErrForbidden
+			}
+			if file.Estado != "disponible" {
+				return ErrConflict
+			}
+		}
+	}
 	for i := len(folders) - 1; i >= 0; i-- {
 		var parent *string
 		parent = &folders[i].ID
@@ -310,21 +445,72 @@ func (s *Service) DeleteFolder(ctx context.Context, usuarioID, folderID string, 
 			return err
 		}
 		for _, file := range files {
-			if err := s.provider.DeleteObject(ctx, file.StorageKey); err != nil {
-				return fmt.Errorf("%w: %v", ErrProvider, err)
+			if !canAccessOwner(rol, usuarioID, file.SubidoPor) {
+				return ErrForbidden
 			}
-			if err := s.repo.SoftDeleteFile(ctx, file.ID); err != nil {
-				return err
-			}
-			if err := s.repo.RegisterActivity(ctx, usuarioID, "eliminacion", file.ID, time.Now()); err != nil {
+			if err := s.deleteObjectAndRecord(ctx, usuarioID, &file); err != nil {
 				return err
 			}
 		}
 	}
 	for i := len(folders) - 1; i >= 0; i-- {
 		if err := s.repo.DeleteFolder(ctx, folders[i].ID, true); err != nil {
+			if errors.Is(err, repositories.ErrFolderNotEmpty) {
+				return ErrFolderNotEmpty
+			}
 			return err
 		}
+	}
+	return nil
+}
+
+func (s *Service) deleteObjectAndRecord(ctx context.Context, usuarioID string, file *domain.ArchivoInterno) error {
+	if err := s.repo.BeginFileDeletion(ctx, file.ID); err != nil {
+		return err
+	}
+	if err := s.provider.DeleteObject(ctx, file.StorageKey); err != nil {
+		diagnostic := safeDeletionDiagnostic(err)
+		if statusErr := s.repo.MarkFileDeletionError(ctx, file.ID, diagnostic); statusErr != nil {
+			return fmt.Errorf("%w: %w; no se pudo registrar el estado de eliminación: %v", ErrProvider, err, statusErr)
+		}
+		return fmt.Errorf("%w: %w", ErrProvider, err)
+	}
+	if err := s.repo.CompleteFileDeletion(ctx, usuarioID, file.ID, time.Now()); err != nil {
+		if errors.Is(err, repositories.ErrFileNotDeletable) {
+			return ErrConflict
+		}
+		return err
+	}
+	return nil
+}
+
+func safeDeletionDiagnostic(err error) string {
+	diagnostic := "provider_error"
+	var safeDiagnostic interface{ SafeDiagnostic() string }
+	if errors.As(err, &safeDiagnostic) {
+		diagnostic = safeDiagnostic.SafeDiagnostic()
+	}
+	return diagnostic
+}
+
+func validStorageRole(rol string) bool {
+	return rol == auth.RolAdmin || rol == auth.RolEditor || rol == auth.RolEmpleado
+}
+
+func canAccessOwner(rol, usuarioID, ownerID string) bool {
+	switch rol {
+	case auth.RolAdmin, auth.RolEditor:
+		return true
+	case auth.RolEmpleado:
+		return usuarioID == ownerID
+	default:
+		return false
+	}
+}
+
+func ownerFilter(rol, usuarioID string) *string {
+	if rol == auth.RolEmpleado {
+		return &usuarioID
 	}
 	return nil
 }
