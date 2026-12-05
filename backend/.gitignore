@@ -1,3 +1,4 @@
 .env
 *.exe
 rema-backend
+.mariadb-data
