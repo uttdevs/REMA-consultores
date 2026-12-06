@@ -11,6 +11,7 @@ const content = ref<{ carpetas: StorageFolder[]; archivos: StorageFile[] }>({ ca
 const breadcrumbs = ref<{ id: string; nombre: string }[]>([{ id: 'raiz', nombre: 'Raíz' }])
 const currentFolderId = computed(() => breadcrumbs.value[breadcrumbs.value.length - 1]?.id || 'raiz')
 const loading = ref(false)
+const downloadingFileId = ref<string | null>(null)
 const storageError = ref('')
 const notice = ref('')
 const viewMode = ref<'grid' | 'list'>('grid')
@@ -34,6 +35,9 @@ const articles = ref<Article[]>([])
 const articlesLoading = ref(false)
 const showArticleModal = ref(false)
 const editingArticle = ref<Article | null>(null)
+const savingArticle = ref(false)
+const articleToast = ref<{ kind: 'success' | 'error'; title: string; message: string; status?: string } | null>(null)
+let articleToastTimer: ReturnType<typeof setTimeout> | undefined
 const availableFiles = ref<StorageFile[]>([])
 const filePickerOpen = ref(false)
 const filePickerMode = ref<'cover' | 'attachments'>('attachments')
@@ -197,6 +201,9 @@ function putToR2(url: string, file: File, contentType: string, item: (typeof upl
 }
 
 async function downloadFile(file: StorageFile) {
+  if (downloadingFileId.value) return
+  downloadingFileId.value = file.id
+  storageError.value = ''
   try {
     const response = await api.download(file.id)
     const anchor = document.createElement('a')
@@ -208,6 +215,8 @@ async function downloadFile(file: StorageFile) {
     anchor.remove()
   } catch (error: any) {
     storageError.value = apiError(error, 'No se pudo generar la descarga.')
+  } finally {
+    downloadingFileId.value = null
   }
 }
 
@@ -351,20 +360,66 @@ async function openArticleModal(article?: Article) {
 }
 
 async function saveArticle() {
+  if (savingArticle.value) return
+  savingArticle.value = true
   try {
+    let saved: Article
+    const creating = !editingArticle.value
     if (editingArticle.value) {
-      await api.updateArticle(editingArticle.value.id, { ...articleForm })
-      notice.value = 'Artículo actualizado correctamente.'
+      saved = await api.updateArticle(editingArticle.value.id, { ...articleForm })
     } else {
-      await api.createArticle({ ...articleForm })
-      notice.value = 'Artículo creado correctamente.'
+      saved = await api.createArticle({ ...articleForm })
     }
     showArticleModal.value = false
     editingArticle.value = null
-    await loadArticles()
+    showArticleToast(saved, creating)
+    try {
+      await loadArticles()
+    } catch (error: any) {
+      storageError.value = apiError(error, 'El artículo se guardó, pero no se pudo actualizar la lista.')
+    }
   } catch (error: any) {
-    storageError.value = apiError(error, 'No se pudo guardar el artículo.')
+    showArticleToastError(apiError(error, 'No se pudo guardar el artículo.'))
+  } finally {
+    savingArticle.value = false
   }
+}
+
+function showArticleToast(article: Article, creating: boolean) {
+  const published = article.status === 'published'
+  articleToast.value = published
+    ? {
+        kind: 'success',
+        title: creating ? '¡Artículo creado correctamente!' : '¡Artículo actualizado correctamente!',
+        message: `El artículo "${article.title}" se ha publicado correctamente.`,
+        status: 'Publicado'
+      }
+    : {
+        kind: 'success',
+        title: creating ? '¡Borrador guardado!' : '¡Borrador actualizado!',
+        message: `El artículo "${article.title}" se ha guardado correctamente y todavía no es visible públicamente.`,
+        status: 'Borrador'
+      }
+  scheduleArticleToastDismissal()
+}
+
+function showArticleToastError(message: string) {
+  articleToast.value = { kind: 'error', title: 'No se pudo guardar el artículo', message }
+  scheduleArticleToastDismissal()
+}
+
+function scheduleArticleToastDismissal() {
+  if (articleToastTimer) clearTimeout(articleToastTimer)
+  articleToastTimer = setTimeout(() => {
+    articleToast.value = null
+    articleToastTimer = undefined
+  }, 5000)
+}
+
+function closeArticleToast() {
+  if (articleToastTimer) clearTimeout(articleToastTimer)
+  articleToastTimer = undefined
+  articleToast.value = null
 }
 
 function openFilePicker(mode: 'cover' | 'attachments') {
@@ -433,6 +488,15 @@ function fileIcon(file: StorageFile) {
 
 <template>
   <div class="admin-shell">
+    <div v-if="articleToast" class="article-toast" :class="`article-toast-${articleToast.kind}`" role="status" aria-live="polite">
+      <span class="article-toast-icon" aria-hidden="true">{{ articleToast.kind === 'success' ? '✓' : '!' }}</span>
+      <div class="article-toast-content">
+        <strong>{{ articleToast.title }}</strong>
+        <span>{{ articleToast.message }}</span>
+        <b v-if="articleToast.status">Estado: {{ articleToast.status }}</b>
+      </div>
+      <button type="button" class="article-toast-close" aria-label="Cerrar notificación" @click="closeArticleToast">×</button>
+    </div>
     <aside class="admin-sidebar" :class="{ open: mobileMenuOpen }" aria-label="Navegación administrativa">
       <NuxtLink class="admin-brand" to="/" aria-label="Ir al sitio público">
         <img src="/images/logo-rema-original.png" alt="REMA Consultores" width="82" height="68">
@@ -526,7 +590,10 @@ function fileIcon(file: StorageFile) {
                 <div><strong :title="file.nombre">{{ file.nombre }}</strong><small>{{ file.mime_type || 'Tipo no disponible' }} · {{ formatSize(file.tamano_bytes) }}</small></div>
               </div>
               <div class="admin-file-actions">
-                <button type="button" @click="downloadFile(file)">Descargar</button>
+                <button type="button" :disabled="downloadingFileId !== null" @click="downloadFile(file)">
+                  <span v-if="downloadingFileId === file.id" class="download-spinner" aria-hidden="true"></span>
+                  {{ downloadingFileId === file.id ? 'Preparando…' : 'Descargar' }}
+                </button>
                 <button type="button" @click="openRename(file)">Renombrar</button>
                 <button type="button" @click="openMove(file)">Mover</button>
                 <button type="button" class="danger" @click="openDeleteFile(file)">Eliminar</button>
@@ -635,11 +702,11 @@ function fileIcon(file: StorageFile) {
       </section>
     </div>
 
-    <div v-if="showArticleModal" class="admin-modal-backdrop" @click.self="showArticleModal = false">
+    <div v-if="showArticleModal" class="admin-modal-backdrop" @click.self="!savingArticle && (showArticleModal = false)">
       <section class="admin-modal article-editor-modal" role="dialog" aria-modal="true" aria-labelledby="article-editor-title">
         <div class="admin-modal-head">
           <h2 id="article-editor-title">{{ editingArticle ? 'Editar artículo' : 'Nuevo artículo' }}</h2>
-          <button type="button" @click="showArticleModal = false">×</button>
+          <button type="button" :disabled="savingArticle" @click="showArticleModal = false">×</button>
         </div>
         <form class="article-editor-form" @submit.prevent="saveArticle">
           <label>Título<input v-model.trim="articleForm.title" minlength="5" maxlength="160" required></label>
@@ -674,8 +741,11 @@ function fileIcon(file: StorageFile) {
             </select>
           </label>
           <div class="admin-modal-actions">
-            <button type="button" class="admin-secondary-button" @click="showArticleModal = false">Cancelar</button>
-            <button type="submit" class="admin-primary-button">{{ editingArticle ? 'Guardar cambios' : 'Crear artículo' }}</button>
+            <button type="button" class="admin-secondary-button" :disabled="savingArticle" @click="showArticleModal = false">Cancelar</button>
+            <button type="submit" class="admin-primary-button" :disabled="savingArticle">
+              <span v-if="savingArticle" class="article-button-spinner" aria-hidden="true"></span>
+              {{ savingArticle ? 'Guardando…' : (editingArticle ? 'Guardar cambios' : 'Crear artículo') }}
+            </button>
           </div>
         </form>
       </section>

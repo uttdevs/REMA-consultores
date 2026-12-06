@@ -5,6 +5,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"mime"
 	"net/url"
 	"strings"
 	"time"
@@ -15,6 +16,7 @@ import (
 	"github.com/aws/smithy-go"
 
 	"rema-backend/internal/modules/storage/domain"
+	"rema-backend/internal/modules/storage/providers"
 )
 
 // Provider comunica el modulo con Cloudflare R2 sin exponer el SDK al resto de la aplicacion.
@@ -80,6 +82,10 @@ func (p *UnavailableProvider) GenerateUploadURL(ctx context.Context, key, conten
 
 // GenerateDownloadURL informa que el proveedor no esta disponible.
 func (p *UnavailableProvider) GenerateDownloadURL(ctx context.Context, key string, ttl time.Duration) (string, error) {
+	return "", errors.New("Cloudflare R2 no esta configurado")
+}
+
+func (p *UnavailableProvider) GenerateDownloadURLWithOptions(ctx context.Context, key string, ttl time.Duration, options providers.DownloadOptions) (string, error) {
 	return "", errors.New("Cloudflare R2 no esta configurado")
 }
 
@@ -164,6 +170,33 @@ func (p *Provider) GenerateDownloadURL(ctx context.Context, key string, ttl time
 	})
 	if err != nil {
 		return "", wrapOperationError("presign_get", err)
+	}
+	return out.URL, nil
+}
+
+// GenerateDownloadURLWithOptions firma Content-Disposition y Content-Type como
+// parámetros de respuesta de S3/R2. No descarga el objeto ni cambia el bucket.
+func (p *Provider) GenerateDownloadURLWithOptions(ctx context.Context, key string, ttl time.Duration, options providers.DownloadOptions) (string, error) {
+	if err := validarTTL(ttl); err != nil {
+		return "", err
+	}
+	disposition := mime.FormatMediaType("attachment", map[string]string{"filename": options.FileName})
+	if disposition == "" {
+		return "", fmt.Errorf("nombre de archivo invalido para Content-Disposition")
+	}
+	input := &s3.GetObjectInput{
+		Bucket:                     aws.String(p.bucket),
+		Key:                        aws.String(key),
+		ResponseContentDisposition: aws.String(disposition),
+	}
+	if options.ContentType != "" {
+		input.ResponseContentType = aws.String(options.ContentType)
+	}
+	out, err := p.presign.PresignGetObject(ctx, input, func(o *s3.PresignOptions) {
+		o.Expires = ttl
+	})
+	if err != nil {
+		return "", wrapOperationError("presign_get_attachment", err)
 	}
 	return out.URL, nil
 }

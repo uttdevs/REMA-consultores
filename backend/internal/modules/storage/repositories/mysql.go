@@ -79,7 +79,66 @@ func (r *MySQLRepository) CreateTables(ctx context.Context) error {
 			return fmt.Errorf("no se pudo crear la estructura de almacenamiento: %w", err)
 		}
 	}
+	if err := r.ensureActivitySnapshots(ctx); err != nil {
+		return fmt.Errorf("no se pudo verificar la estructura historica de actividad: %w", err)
+	}
 	return nil
+}
+
+// ensureActivitySnapshots upgrades installations created before activity names
+// were persisted. CREATE TABLE IF NOT EXISTS deliberately does not alter an
+// existing table, so this check is required for upgrades as well as fresh
+// installations. It is idempotent and does not remove or rewrite event keys.
+func (r *MySQLRepository) ensureActivitySnapshots(ctx context.Context) error {
+	columns := []struct {
+		name string
+		ddl  string
+	}{
+		{name: "usuario_nombre", ddl: "ALTER TABLE storage_actividad ADD COLUMN usuario_nombre VARCHAR(512) NULL"},
+		{name: "archivo_nombre", ddl: "ALTER TABLE storage_actividad ADD COLUMN archivo_nombre VARCHAR(255) NULL"},
+	}
+	for _, column := range columns {
+		var exists bool
+		if err := r.db.QueryRowContext(ctx, `
+			SELECT EXISTS(
+				SELECT 1 FROM information_schema.columns
+				WHERE table_schema=DATABASE() AND table_name='storage_actividad' AND column_name=?
+			)`, column.name).Scan(&exists); err != nil {
+			return err
+		}
+		if !exists {
+			if _, err := r.db.ExecContext(ctx, column.ddl); err != nil {
+				return err
+			}
+		}
+	}
+
+	// Backfill only missing/placeholder snapshots. Existing snapshots remain
+	// authoritative, which preserves historical names across later renames.
+	_, err := r.db.ExecContext(ctx, `
+		UPDATE storage_actividad AS a
+		LEFT JOIN usuarios AS u ON u.id=a.usuario_id
+		LEFT JOIN storage_archivos AS f ON f.id=a.archivo_id
+		SET
+			a.usuario_nombre=COALESCE(
+				CASE WHEN NULLIF(TRIM(a.usuario_nombre),'') IS NOT NULL
+					AND TRIM(a.usuario_nombre) NOT IN ('Usuario no disponible','Nombre no disponible')
+					THEN a.usuario_nombre END,
+				NULLIF(TRIM(CONCAT_WS(' ', NULLIF(TRIM(u.nombre),''),
+					NULLIF(TRIM(u.apellido_paterno),''), NULLIF(TRIM(u.apellido_materno),''))),''),
+				'Usuario no disponible'),
+			a.archivo_nombre=COALESCE(
+				CASE WHEN NULLIF(TRIM(a.archivo_nombre),'') IS NOT NULL
+					AND TRIM(a.archivo_nombre) NOT IN ('Nombre no disponible','Archivo eliminado (nombre no disponible)')
+					THEN a.archivo_nombre END,
+				NULLIF(TRIM(f.nombre),''),
+				CASE WHEN a.accion='eliminacion' THEN 'Archivo eliminado (nombre no disponible)'
+					ELSE 'Nombre no disponible' END)
+		WHERE a.usuario_nombre IS NULL OR TRIM(a.usuario_nombre)=''
+			OR TRIM(a.usuario_nombre) IN ('Usuario no disponible','Nombre no disponible')
+			OR a.archivo_nombre IS NULL OR TRIM(a.archivo_nombre)=''
+			OR TRIM(a.archivo_nombre) IN ('Nombre no disponible','Archivo eliminado (nombre no disponible)')`)
+	return err
 }
 
 // CreateFolder inserta una carpeta y sus metadatos.
