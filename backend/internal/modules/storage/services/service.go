@@ -236,7 +236,16 @@ func (s *Service) DownloadURL(ctx context.Context, usuarioID, rol, fileID string
 	if file.Estado != "disponible" || file.EliminacionEstado == "pendiente" {
 		return "", ErrConflict
 	}
-	url, err := s.provider.GenerateDownloadURL(ctx, file.StorageKey, s.config.DownloadTTL)
+	options := providers.DownloadOptions{FileName: file.Nombre}
+	if file.MIMEType != nil {
+		options.ContentType = *file.MIMEType
+	}
+	url := ""
+	if downloadable, ok := s.provider.(providers.DownloadProvider); ok {
+		url, err = downloadable.GenerateDownloadURLWithOptions(ctx, file.StorageKey, s.config.DownloadTTL, options)
+	} else {
+		url, err = s.provider.GenerateDownloadURL(ctx, file.StorageKey, s.config.DownloadTTL)
+	}
 	if err != nil {
 		return "", fmt.Errorf("%w: %w", ErrProvider, err)
 	}

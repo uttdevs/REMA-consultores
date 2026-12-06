@@ -16,3 +16,16 @@ type StorageProvider interface {
 	ObjectExists(ctx context.Context, key string) (bool, error)
 	DeleteObject(ctx context.Context, key string) error
 }
+
+// DownloadOptions describe los encabezados de respuesta que deben firmarse
+// para una descarga administrativa, sin cambiar la configuración del bucket.
+type DownloadOptions struct {
+	FileName    string
+	ContentType string
+}
+
+// DownloadProvider permite solicitar una URL firmada como descarga adjunta.
+// Se mantiene separado de StorageProvider para no romper proveedores externos.
+type DownloadProvider interface {
+	GenerateDownloadURLWithOptions(ctx context.Context, key string, ttl time.Duration, options DownloadOptions) (string, error)
+}
