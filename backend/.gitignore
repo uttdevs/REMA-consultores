@@ -2,3 +2,4 @@
 *.exe
 rema-backend
 .mariadb-data
+mysqld.sock
