@@ -1,6 +1,6 @@
 # Despliegue en Dokploy
 
-La aplicación tiene dos servicios que se despliegan por separado: frontend Nuxt (Node.js, puerto `3000`) y API Go (puerto `8080`). Ambos usan el mismo `Dockerfile` de la raíz; el argumento de build `SERVICE` selecciona la imagen. MySQL/MariaDB y Cloudflare R2 son servicios externos y no se incluyen en el contenedor.
+La aplicación tiene dos servicios que se despliegan por separado: frontend Nuxt (Node.js, puerto `3000`) y API Go (puerto `8080`). Ambos usan el mismo `Dockerfile` de la raíz; el campo **Docker Build Stage** selecciona la etapa que se construye. MySQL/MariaDB y Cloudflare R2 son servicios externos y no se incluyen en el contenedor.
 
 ## 1. Preparar la base de datos
 
@@ -15,7 +15,7 @@ En Dokploy, crea una aplicación desde este repositorio y configura:
 - **Build type:** Dockerfile.
 - **Build context / Docker build path:** raíz del repositorio.
 - **Dockerfile path:** `Dockerfile`.
-- **Build argument:** `SERVICE=backend`.
+- **Docker Build Stage:** `backend-runtime`.
 - **Puerto del contenedor:** `8080`.
 - Asigna un dominio, por ejemplo `api.tudominio.com`, con HTTPS.
 
@@ -49,7 +49,7 @@ Crea otra aplicación desde el mismo repositorio y configura:
 - **Build type:** Dockerfile.
 - **Build context / Docker build path:** raíz del repositorio.
 - **Dockerfile path:** `Dockerfile`.
-- **Build argument:** `SERVICE=frontend`.
+- **Docker Build Stage:** `frontend-runtime`.
 - **Puerto del contenedor:** `3000`.
 - Asigna el dominio público, por ejemplo `www.tudominio.com`, con HTTPS.
 
@@ -70,4 +70,4 @@ El frontend envía las llamadas de contacto, blog y administración al dominio d
 
 ## Actualizaciones y datos
 
-Ambas aplicaciones se reconstruyen desde la raíz del repositorio; conserva sus respectivos argumentos `SERVICE` al volver a desplegar. La base de datos y los archivos de R2 permanecen fuera de las imágenes, por lo que no se borran al publicar una versión nueva. Configura respaldos regulares para la base y guarda las claves de cifrado y acceso a R2 fuera del repositorio.
+Ambas aplicaciones se reconstruyen desde la raíz del repositorio; conserva sus respectivas etapas (`backend-runtime` y `frontend-runtime`) al volver a desplegar. La base de datos y los archivos de R2 permanecen fuera de las imágenes, por lo que no se borran al publicar una versión nueva. Configura respaldos regulares para la base y guarda las claves de cifrado y acceso a R2 fuera del repositorio.

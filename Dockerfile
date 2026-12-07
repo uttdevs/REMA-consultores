@@ -1,5 +1,4 @@
 # syntax=docker/dockerfile:1.7
-ARG SERVICE=frontend
 
 FROM node:22-alpine AS frontend-build
 WORKDIR /app
@@ -35,4 +34,4 @@ EXPOSE 8080
 USER 65532:65532
 CMD ["/rema-api"]
 
-FROM ${SERVICE}-runtime AS runtime
+FROM frontend-runtime AS runtime
