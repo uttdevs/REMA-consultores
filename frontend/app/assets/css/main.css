@@ -130,6 +130,12 @@ h1 span,h2 span { color: var(--purple); }
 .form-field input,.form-field textarea { width: 100%; background: #fbfafd; border: 1px solid #e7dcef; border-radius: 8px; padding: 12px; color: var(--ink); outline: none; }
 .form-field input:focus,.form-field textarea:focus { border-color: var(--violet); box-shadow: 0 0 0 3px #b14aed24; }
 .form-field textarea { resize: vertical; }
+.form-consent { display: flex; align-items: flex-start; gap: 10px; font-weight: 500; font-size: .82rem; color: var(--muted); line-height: 1.45; cursor: pointer; }
+.form-consent input[type="checkbox"] { width: 16px; height: 16px; margin-top: 2px; flex-shrink: 0; accent-color: var(--purple); }
+.form-error { color: #b42318; font-size: .78rem; line-height: 1.35; }
+.form-alert { margin: 0; padding: 11px 14px; border-radius: 8px; font-size: .84rem; line-height: 1.45; }
+.form-alert.is-success { background: #ecfdf3; color: #067647; border: 1px solid #abefc6; }
+.form-alert.is-error { background: #fef3f2; color: #b42318; border: 1px solid #fecdca; }
 .full { grid-column: 1 / -1; }
 
 /* PIE DE PÁGINA */

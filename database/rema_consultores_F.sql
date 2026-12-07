@@ -1,398 +1,218 @@
-CREATE DATABASE IF NOT EXISTS `correccion_rema` CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci;
-USE `correccion_rema`;
+-- =====================================================================
+-- REMA Consultores - Esquema Maestro de Base de Datos (MySQL / MariaDB)
+-- Módulos activos:
+--   - Autenticación, sesiones, usuarios y perfiles profesionales (RF-04)
+--   - Contacto con datos cifrados en aplicación (RF-02)
+--   - Almacenamiento privado en Cloudflare R2 (RF-08, RF-09, RF-10)
+--   - Blog / Artículos y adjuntos (RF-03, RF-05, RF-07)
+-- =====================================================================
+
+CREATE DATABASE IF NOT EXISTS `rema_consultores`
+  CHARACTER SET utf8mb4
+  COLLATE utf8mb4_unicode_ci;
+
+USE `rema_consultores`;
 
 SET SQL_MODE = "NO_AUTO_VALUE_ON_ZERO";
-START TRANSACTION;
 SET time_zone = "+00:00";
 
-/*!40101 SET @OLD_CHARACTER_SET_CLIENT=@@CHARACTER_SET_CLIENT */;
-/*!40101 SET @OLD_CHARACTER_SET_RESULTS=@@CHARACTER_SET_RESULTS */;
-/*!40101 SET @OLD_COLLATION_CONNECTION=@@COLLATION_CONNECTION */;
-/*!40101 SET NAMES utf8mb4 */;
+-- ---------------------------------------------------------------------
+-- 1. Usuarios, perfiles profesionales y sesiones (RF-04)
+-- ---------------------------------------------------------------------
 
-CREATE TABLE `autores` (
-  `id` int(11) NOT NULL,
-  `nombre` varchar(120) NOT NULL,
-  `tipo` enum('persona','empresa') NOT NULL DEFAULT 'persona'
+CREATE TABLE IF NOT EXISTS `usuarios` (
+  `id` CHAR(36) NOT NULL PRIMARY KEY,
+  `nombre` VARCHAR(150) NOT NULL,
+  `apellido_paterno` VARCHAR(100) NULL,
+  `apellido_materno` VARCHAR(100) NULL,
+  `email` VARCHAR(191) NOT NULL,
+  `nombre_usuario` VARCHAR(80) NULL,
+  `telefono` VARCHAR(20) NULL,
+  `password_hash` VARCHAR(255) NOT NULL,
+  `rol` ENUM('admin', 'editor', 'empleado') NOT NULL DEFAULT 'editor',
+  `activo` TINYINT(1) NOT NULL DEFAULT 1,
+  `es_abogado` TINYINT(1) NOT NULL DEFAULT 0,
+  `creado_en` DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+  `actualizado_en` DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
+  UNIQUE INDEX `uq_usuarios_email` (`email`),
+  UNIQUE INDEX `uq_usuarios_nombre_usuario` (`nombre_usuario`),
+  INDEX `idx_usuarios_rol` (`rol`),
+  INDEX `idx_usuarios_activo` (`activo`),
+  INDEX `idx_usuarios_creado` (`creado_en`)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
 
-CREATE TABLE `bitacora` (
-  `id` bigint(20) NOT NULL,
-  `usuario_id` int(11) DEFAULT NULL,
-  `accion` varchar(50) NOT NULL,
-  `tabla` varchar(60) DEFAULT NULL,
-  `registro_id` int(11) DEFAULT NULL,
-  `detalle` json DEFAULT NULL,
-  `ip` varchar(45) DEFAULT NULL,
-  `user_agent` varchar(255) DEFAULT NULL,
-  `created_at` datetime NOT NULL DEFAULT current_timestamp()
+-- La profesión y sus datos no afectan los permisos definidos por usuarios.rol.
+CREATE TABLE IF NOT EXISTS `perfiles_profesionales` (
+  `usuario_id` CHAR(36) NOT NULL PRIMARY KEY,
+  `cedula_profesional` VARCHAR(50) NOT NULL,
+  `especialidad` VARCHAR(150) NOT NULL,
+  `area_practica` VARCHAR(150) NOT NULL,
+  `descripcion` TEXT NULL,
+  `anos_experiencia` SMALLINT UNSIGNED NULL,
+  `fotografia_url` VARCHAR(1024) NULL,
+  `activo` TINYINT(1) NOT NULL DEFAULT 1,
+  `creado_en` DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+  `actualizado_en` DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
+  UNIQUE INDEX `uq_perfiles_profesionales_cedula` (`cedula_profesional`),
+  INDEX `idx_perfiles_profesionales_activo` (`activo`),
+  CONSTRAINT `fk_perfiles_profesionales_usuario`
+    FOREIGN KEY (`usuario_id`) REFERENCES `usuarios` (`id`) ON DELETE RESTRICT
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
 
-CREATE TABLE `categorias_blog` (
-  `id` int(11) NOT NULL,
-  `nombre` varchar(80) NOT NULL,
-  `slug` varchar(100) NOT NULL
+CREATE TABLE IF NOT EXISTS `sesiones` (
+  `id` VARCHAR(128) NOT NULL PRIMARY KEY,
+  `usuario_id` CHAR(36) NOT NULL,
+  `ip` VARCHAR(45) NOT NULL DEFAULT '',
+  `user_agent` VARCHAR(500) NOT NULL DEFAULT '',
+  `creado_en` DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+  `ultimo_acceso` DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+  `expira_en` DATETIME NOT NULL,
+  INDEX `idx_sesiones_usuario` (`usuario_id`),
+  INDEX `idx_sesiones_expira` (`expira_en`),
+  CONSTRAINT `fk_sesiones_usuario`
+    FOREIGN KEY (`usuario_id`) REFERENCES `usuarios` (`id`) ON DELETE CASCADE
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
 
-CREATE TABLE `citas` (
-  `id` int(11) NOT NULL,
-  `usuario_id` int(11) DEFAULT NULL,
-  `nombre` varbinary(512) NOT NULL,
-  `correo` varbinary(768) NOT NULL,
-  `correo_hash` char(64) NOT NULL,
-  `telefono` varbinary(128) DEFAULT NULL,
-  `servicio_id` int(11) NOT NULL,
-  `oficina_id` int(11) DEFAULT NULL,
-  `modalidad` enum('presencial','en_linea') NOT NULL,
-  `fecha_hora` datetime NOT NULL,
-  `duracion_minutos` int(11) NOT NULL DEFAULT 60,
-  `fecha_fin` datetime GENERATED ALWAYS AS (`fecha_hora` + interval `duracion_minutos` minute) PERSISTENT,
-  `estado` enum('pendiente','confirmada','cancelada','completada') NOT NULL DEFAULT 'pendiente',
-  `notas` mediumblob DEFAULT NULL,
-  `acepta_privacidad` tinyint(1) NOT NULL DEFAULT 0,
-  `acepta_privacidad_en` datetime DEFAULT NULL,
-  `slot_key` varchar(40) DEFAULT NULL,
-  `created_at` datetime NOT NULL DEFAULT current_timestamp(),
-  `updated_at` datetime NOT NULL DEFAULT current_timestamp() ON UPDATE current_timestamp(),
-  CONSTRAINT `chk_citas_oficina_presencial` CHECK (`modalidad` <> 'presencial' OR `oficina_id` IS NOT NULL),
-  CONSTRAINT `chk_citas_duracion` CHECK (`duracion_minutos` BETWEEN 15 AND 480),
-  CONSTRAINT `chk_citas_privacidad` CHECK (`acepta_privacidad` = 0 OR `acepta_privacidad_en` IS NOT NULL)
+-- ---------------------------------------------------------------------
+-- 2. Mensajes de contacto (RF-02) - PII cifrada con AES-256-GCM
+-- ---------------------------------------------------------------------
+
+CREATE TABLE IF NOT EXISTS `mensajes_contacto` (
+  `id` INT NOT NULL AUTO_INCREMENT PRIMARY KEY,
+  `nombre` VARBINARY(512) NOT NULL,
+  `empresa` VARBINARY(600) NULL,
+  `telefono` VARBINARY(128) NULL,
+  `correo` VARBINARY(768) NOT NULL,
+  `correo_hash` CHAR(64) NOT NULL,
+  `asunto` VARBINARY(768) NOT NULL,
+  `mensaje` MEDIUMBLOB NOT NULL,
+  `key_version` TINYINT UNSIGNED NOT NULL DEFAULT 1,
+  `acepta_privacidad` TINYINT(1) NOT NULL DEFAULT 0,
+  `acepta_privacidad_en` DATETIME NULL,
+  `estado` ENUM('nuevo', 'leido', 'atendido') NOT NULL DEFAULT 'nuevo',
+  `atendido_por` CHAR(36) NULL,
+  `atendido_en` DATETIME NULL,
+  `creado_en` DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+  INDEX `idx_mensajes_estado` (`estado`, `creado_en`),
+  INDEX `idx_mensajes_correo_hash` (`correo_hash`),
+  INDEX `idx_mensajes_atendido_por` (`atendido_por`),
+  INDEX `idx_mensajes_creado` (`creado_en`),
+  CONSTRAINT `chk_mensajes_privacidad`
+    CHECK (`acepta_privacidad` = 0 OR `acepta_privacidad_en` IS NOT NULL),
+  CONSTRAINT `fk_mensajes_atendido_por`
+    FOREIGN KEY (`atendido_por`) REFERENCES `usuarios` (`id`) ON DELETE SET NULL
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
 
-CREATE TABLE `configuracion_sitio` (
-  `id` int(11) NOT NULL,
-  `clave` varchar(100) NOT NULL,
-  `valor` text DEFAULT NULL,
-  `descripcion` varchar(200) DEFAULT NULL,
-  `actualizado_por` int(11) DEFAULT NULL,
-  `updated_at` datetime NOT NULL DEFAULT current_timestamp() ON UPDATE current_timestamp()
+-- ---------------------------------------------------------------------
+-- 3. Almacenamiento privado en Cloudflare R2 (RF-08, RF-09, RF-10)
+-- ---------------------------------------------------------------------
+
+CREATE TABLE IF NOT EXISTS `storage_carpetas` (
+  `id` CHAR(36) NOT NULL PRIMARY KEY,
+  `nombre` VARCHAR(255) NOT NULL,
+  `carpeta_padre_id` CHAR(36) NULL,
+  `subido_por` CHAR(36) NOT NULL,
+  `creado_en` DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+  INDEX `idx_storage_carpetas_padre` (`carpeta_padre_id`),
+  INDEX `idx_storage_carpetas_usuario` (`subido_por`),
+  CONSTRAINT `fk_storage_carpetas_padre`
+    FOREIGN KEY (`carpeta_padre_id`) REFERENCES `storage_carpetas` (`id`) ON DELETE RESTRICT,
+  CONSTRAINT `fk_storage_carpetas_usuario`
+    FOREIGN KEY (`subido_por`) REFERENCES `usuarios` (`id`) ON DELETE RESTRICT
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
 
-CREATE TABLE `mensajes_contacto` (
-  `id` int(11) NOT NULL,
-  `usuario_id` int(11) DEFAULT NULL,
-  `nombre` varbinary(512) NOT NULL,
-  `empresa` varbinary(512) DEFAULT NULL,
-  `telefono` varbinary(128) DEFAULT NULL,
-  `correo` varbinary(768) NOT NULL,
-  `correo_hash` char(64) NOT NULL,
-  `asunto` varbinary(768) NOT NULL,
-  `mensaje` mediumblob NOT NULL,
-  `acepta_privacidad` tinyint(1) NOT NULL DEFAULT 0,
-  `acepta_privacidad_en` datetime DEFAULT NULL,
-  `estado` enum('nuevo','leido','atendido') NOT NULL DEFAULT 'nuevo',
-  `servicio_id` int(11) DEFAULT NULL,
-  `atendido_por` int(11) DEFAULT NULL,
-  `atendido_en` datetime DEFAULT NULL,
-  `created_at` datetime NOT NULL DEFAULT current_timestamp(),
-  CONSTRAINT `chk_mensajes_privacidad` CHECK (`acepta_privacidad` = 0 OR `acepta_privacidad_en` IS NOT NULL)
+CREATE TABLE IF NOT EXISTS `storage_archivos` (
+  `id` CHAR(36) NOT NULL PRIMARY KEY,
+  `nombre` VARCHAR(255) NOT NULL,
+  `carpeta_padre_id` CHAR(36) NULL,
+  `tamano_bytes` BIGINT UNSIGNED NULL,
+  `mime_type` VARCHAR(255) NULL,
+  `subido_por` CHAR(36) NOT NULL,
+  `storage_key` VARCHAR(1024) NOT NULL,
+  `proveedor` VARCHAR(32) NOT NULL DEFAULT 'cloudflare_r2',
+  `estado` ENUM('pendiente', 'disponible', 'eliminado') NOT NULL DEFAULT 'pendiente',
+  `creado_en` DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+  `eliminado_en` DATETIME NULL,
+  `eliminacion_estado` VARCHAR(32) NULL,
+  `eliminacion_error` TEXT NULL,
+  INDEX `idx_storage_archivos_key` (`storage_key`(255)),
+  INDEX `idx_storage_archivos_padre` (`carpeta_padre_id`),
+  INDEX `idx_storage_archivos_usuario` (`subido_por`),
+  INDEX `idx_storage_archivos_estado` (`estado`),
+  CONSTRAINT `fk_storage_archivos_padre`
+    FOREIGN KEY (`carpeta_padre_id`) REFERENCES `storage_carpetas` (`id`) ON DELETE RESTRICT,
+  CONSTRAINT `fk_storage_archivos_usuario`
+    FOREIGN KEY (`subido_por`) REFERENCES `usuarios` (`id`) ON DELETE RESTRICT
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
 
-CREATE TABLE `oficinas` (
-  `id` int(11) NOT NULL,
-  `ciudad` varchar(80) NOT NULL,
-  `direccion` varchar(255) DEFAULT NULL,
-  `telefono` varchar(20) DEFAULT NULL,
-  `correo` varchar(150) DEFAULT NULL,
-  `horario` varchar(150) DEFAULT NULL,
-  `mapa_url` varchar(255) DEFAULT NULL,
-  `activo` tinyint(1) NOT NULL DEFAULT 1
+CREATE TABLE IF NOT EXISTS `storage_actividad` (
+  `id` BIGINT UNSIGNED NOT NULL AUTO_INCREMENT PRIMARY KEY,
+  `usuario_id` CHAR(36) NOT NULL,
+  `usuario_nombre` VARCHAR(512) NULL,
+  `accion` ENUM('subida', 'descarga', 'eliminacion') NOT NULL,
+  `archivo_id` CHAR(36) NOT NULL,
+  `archivo_nombre` VARCHAR(255) NULL,
+  `fecha` DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+  INDEX `idx_storage_actividad_usuario` (`usuario_id`),
+  INDEX `idx_storage_actividad_accion` (`accion`),
+  INDEX `idx_storage_actividad_fecha` (`fecha`),
+  CONSTRAINT `fk_storage_actividad_usuario`
+    FOREIGN KEY (`usuario_id`) REFERENCES `usuarios` (`id`) ON DELETE RESTRICT
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
 
-CREATE TABLE `publicaciones` (
-  `id` int(11) NOT NULL,
-  `titulo` varchar(200) NOT NULL,
-  `slug` varchar(220) NOT NULL,
-  `descripcion` varchar(300) NOT NULL,
-  `meta_titulo` varchar(200) DEFAULT NULL,
-  `meta_descripcion` varchar(300) DEFAULT NULL,
-  `contenido` mediumtext NOT NULL,
-  `imagen_portada` varchar(255) DEFAULT NULL,
-  `autor_id` int(11) NOT NULL,
-  `creado_por` int(11) NOT NULL,
-  `categoria_id` int(11) NOT NULL,
-  `estado` enum('borrador','programado','publicado') NOT NULL DEFAULT 'borrador',
-  `publicado_en` datetime DEFAULT NULL,
-  `created_at` datetime NOT NULL DEFAULT current_timestamp(),
-  `updated_at` datetime NOT NULL DEFAULT current_timestamp() ON UPDATE current_timestamp(),
-  CONSTRAINT `chk_publicaciones_fecha` CHECK (`estado` = 'borrador' OR `publicado_en` IS NOT NULL)
+-- ---------------------------------------------------------------------
+-- 4. Blog / Artículos y archivos adjuntos (RF-03, RF-05, RF-07)
+-- ---------------------------------------------------------------------
+
+CREATE TABLE IF NOT EXISTS `articles` (
+  `id` CHAR(36) NOT NULL PRIMARY KEY,
+  `slug` VARCHAR(160) NOT NULL,
+  `title` VARCHAR(160) NOT NULL,
+  `subtitle` VARCHAR(500) NOT NULL,
+  `content` MEDIUMTEXT NOT NULL,
+  `cover_file_id` CHAR(36) NULL,
+  `status` ENUM('draft', 'published') NOT NULL DEFAULT 'draft',
+  `author_id` CHAR(36) NOT NULL,
+  `created_at` DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+  `published_at` DATETIME NULL,
+  `updated_at` DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
+  UNIQUE INDEX `uq_articles_slug` (`slug`),
+  INDEX `idx_articles_status_published` (`status`, `published_at`),
+  CONSTRAINT `fk_articles_author`
+    FOREIGN KEY (`author_id`) REFERENCES `usuarios` (`id`) ON DELETE RESTRICT,
+  CONSTRAINT `fk_articles_cover`
+    FOREIGN KEY (`cover_file_id`) REFERENCES `storage_archivos` (`id`) ON DELETE RESTRICT
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
 
-CREATE TABLE `publicacion_imagenes` (
-  `id` int(11) NOT NULL,
-  `publicacion_id` int(11) NOT NULL,
-  `ruta` varchar(255) NOT NULL,
-  `descripcion` varchar(150) DEFAULT NULL,
-  `orden` int(11) NOT NULL DEFAULT 0
+CREATE TABLE IF NOT EXISTS `article_archivos` (
+  `article_id` CHAR(36) NOT NULL,
+  `archivo_id` CHAR(36) NOT NULL,
+  `posicion` INT UNSIGNED NOT NULL DEFAULT 0,
+  `creado_en` DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+  PRIMARY KEY (`article_id`, `archivo_id`),
+  INDEX `idx_article_archivos_archivo` (`archivo_id`),
+  CONSTRAINT `fk_article_archivos_article`
+    FOREIGN KEY (`article_id`) REFERENCES `articles` (`id`) ON DELETE CASCADE,
+  CONSTRAINT `fk_article_archivos_file`
+    FOREIGN KEY (`archivo_id`) REFERENCES `storage_archivos` (`id`) ON DELETE RESTRICT
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
 
-CREATE TABLE `redes_sociales` (
-  `id` int(11) NOT NULL,
-  `nombre` varchar(50) NOT NULL,
-  `url` varchar(255) NOT NULL,
-  `icono` varchar(80) DEFAULT NULL,
-  `orden` int(11) NOT NULL DEFAULT 0,
-  `activo` tinyint(1) NOT NULL DEFAULT 1
-) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
-
-CREATE TABLE `servicios` (
-  `id` int(11) NOT NULL,
-  `nombre` varchar(100) NOT NULL,
-  `slug` varchar(120) NOT NULL,
-  `descripcion` text DEFAULT NULL,
-  `icono` varchar(80) DEFAULT NULL,
-  `orden` int(11) NOT NULL DEFAULT 0,
-  `activo` tinyint(1) NOT NULL DEFAULT 1,
-  `created_at` datetime NOT NULL DEFAULT current_timestamp(),
-  `updated_at` datetime NOT NULL DEFAULT current_timestamp() ON UPDATE current_timestamp()
-) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
-
-CREATE TABLE `servicio_items` (
-  `id` int(11) NOT NULL,
-  `servicio_id` int(11) NOT NULL,
-  `texto` varchar(200) NOT NULL,
-  `orden` int(11) NOT NULL DEFAULT 0
-) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
-
-CREATE TABLE `tokens_usuario` (
-  `id` int(11) NOT NULL,
-  `usuario_id` int(11) NOT NULL,
-  `tipo` enum('recuperar_password') NOT NULL DEFAULT 'recuperar_password',
-  `token_hash` char(64) NOT NULL,
-  `expira_en` datetime NOT NULL,
-  `usado_en` datetime DEFAULT NULL,
-  `created_at` datetime NOT NULL DEFAULT current_timestamp()
-) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
-
-CREATE TABLE `usuarios` (
-  `id` int(11) NOT NULL,
-  `nombre` varchar(100) NOT NULL,
-  `correo` varchar(150) NOT NULL,
-  `password_hash` varchar(255) NOT NULL,
-  `rol` enum('admin','editor') NOT NULL DEFAULT 'editor',
-  `activo` tinyint(1) NOT NULL DEFAULT 1,
-  `intentos_fallidos` tinyint(3) UNSIGNED NOT NULL DEFAULT 0,
-  `bloqueado_hasta` datetime DEFAULT NULL,
-  `ultimo_acceso` datetime DEFAULT NULL,
-  `created_at` datetime NOT NULL DEFAULT current_timestamp(),
-  `updated_at` datetime NOT NULL DEFAULT current_timestamp() ON UPDATE current_timestamp()
-) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
-
-CREATE TABLE `valores_agregados` (
-  `id` int(11) NOT NULL,
-  `titulo` varchar(120) NOT NULL,
-  `descripcion` text DEFAULT NULL,
-  `orden` int(11) NOT NULL DEFAULT 0,
-  `activo` tinyint(1) NOT NULL DEFAULT 1
-) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
-
-CREATE TABLE `carpetas` (
-  `id` int(11) NOT NULL AUTO_INCREMENT,
-  `nombre` varchar(150) NOT NULL,
-  `carpeta_padre_id` int(11) DEFAULT NULL,
-  `creado_por` int(11) NOT NULL,
-  `created_at` datetime NOT NULL DEFAULT current_timestamp(),
-  PRIMARY KEY (`id`),
-  KEY `idx_carpetas_padre` (`carpeta_padre_id`),
-  KEY `idx_carpetas_creado_por` (`creado_por`)
-) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
-
-CREATE TABLE `archivos` (
-  `id` int(11) NOT NULL AUTO_INCREMENT,
-  `nombre` varchar(255) NOT NULL,
-  `carpeta_id` int(11) DEFAULT NULL,
-  `ruta_bucket` varchar(500) NOT NULL,
-  `mime_type` varchar(120) DEFAULT NULL,
-  `tamano_bytes` bigint(20) DEFAULT NULL,
-  `sha256` char(64) DEFAULT NULL,
-  `subido_por` int(11) NOT NULL,
-  `disponible` tinyint(1) NOT NULL DEFAULT 0,
-  `eliminado_en` datetime DEFAULT NULL,
-  `created_at` datetime NOT NULL DEFAULT current_timestamp(),
-  PRIMARY KEY (`id`),
-  KEY `idx_archivos_carpeta` (`carpeta_id`),
-  KEY `idx_archivos_subido_por` (`subido_por`),
-  KEY `idx_archivos_eliminado` (`eliminado_en`)
-) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
-
-CREATE TABLE `solicitudes_privacidad` (
-  `id` int(11) NOT NULL AUTO_INCREMENT,
-  `tipo` enum('acceso','rectificacion','cancelacion','oposicion') NOT NULL,
-  `nombre` varbinary(512) NOT NULL,
-  `correo` varbinary(768) NOT NULL,
-  `correo_hash` char(64) NOT NULL,
-  `detalle` mediumblob DEFAULT NULL,
-  `estado` enum('recibida','en_proceso','resuelta','rechazada') NOT NULL DEFAULT 'recibida',
-  `atendido_por` int(11) DEFAULT NULL,
-  `atendido_en` datetime DEFAULT NULL,
-  `created_at` datetime NOT NULL DEFAULT current_timestamp(),
-  PRIMARY KEY (`id`),
-  KEY `idx_solicitudes_estado` (`estado`,`created_at`),
-  KEY `idx_solicitudes_correo_hash` (`correo_hash`),
-  KEY `idx_solicitudes_atendido_por` (`atendido_por`)
-) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
-
-ALTER TABLE `autores`
-  ADD PRIMARY KEY (`id`);
-
-ALTER TABLE `bitacora`
-  ADD PRIMARY KEY (`id`),
-  ADD KEY `idx_bitacora_usuario` (`usuario_id`),
-  ADD KEY `idx_bitacora_fecha` (`created_at`),
-  ADD KEY `idx_bitacora_tabla_registro` (`tabla`,`registro_id`);
-
-ALTER TABLE `categorias_blog`
-  ADD PRIMARY KEY (`id`),
-  ADD UNIQUE KEY `uq_categorias_slug` (`slug`);
-
-ALTER TABLE `citas`
-  ADD PRIMARY KEY (`id`),
-  ADD UNIQUE KEY `uq_citas_slot` (`slot_key`),
-  ADD KEY `idx_citas_fecha` (`fecha_hora`),
-  ADD KEY `idx_citas_rango` (`fecha_hora`,`fecha_fin`),
-  ADD KEY `idx_citas_estado_fecha` (`estado`,`fecha_hora`),
-  ADD KEY `idx_citas_correo_hash` (`correo_hash`),
-  ADD KEY `idx_citas_usuario` (`usuario_id`),
-  ADD KEY `idx_citas_servicio` (`servicio_id`),
-  ADD KEY `idx_citas_oficina` (`oficina_id`);
-
-ALTER TABLE `configuracion_sitio`
-  ADD PRIMARY KEY (`id`),
-  ADD UNIQUE KEY `uq_config_clave` (`clave`),
-  ADD KEY `idx_config_actualizado_por` (`actualizado_por`);
-
-ALTER TABLE `mensajes_contacto`
-  ADD PRIMARY KEY (`id`),
-  ADD KEY `idx_mensajes_estado` (`estado`,`created_at`),
-  ADD KEY `idx_mensajes_correo_hash` (`correo_hash`),
-  ADD KEY `idx_mensajes_usuario` (`usuario_id`),
-  ADD KEY `idx_mensajes_servicio` (`servicio_id`),
-  ADD KEY `idx_mensajes_atendido_por` (`atendido_por`);
-
-ALTER TABLE `oficinas`
-  ADD PRIMARY KEY (`id`);
-
-ALTER TABLE `publicaciones`
-  ADD PRIMARY KEY (`id`),
-  ADD UNIQUE KEY `uq_publicaciones_slug` (`slug`),
-  ADD KEY `idx_publicaciones_estado_fecha` (`estado`,`publicado_en`),
-  ADD KEY `idx_publicaciones_categoria` (`categoria_id`),
-  ADD KEY `idx_publicaciones_autor` (`autor_id`),
-  ADD KEY `idx_publicaciones_creado_por` (`creado_por`),
-  ADD FULLTEXT KEY `ft_publicaciones_busqueda` (`titulo`,`descripcion`,`contenido`);
-
-ALTER TABLE `publicacion_imagenes`
-  ADD PRIMARY KEY (`id`),
-  ADD KEY `idx_pub_imagenes` (`publicacion_id`,`orden`);
-
-ALTER TABLE `redes_sociales`
-  ADD PRIMARY KEY (`id`);
-
-ALTER TABLE `servicios`
-  ADD PRIMARY KEY (`id`),
-  ADD UNIQUE KEY `uq_servicios_slug` (`slug`);
-
-ALTER TABLE `servicio_items`
-  ADD PRIMARY KEY (`id`),
-  ADD KEY `idx_servicio_items` (`servicio_id`,`orden`);
-
-ALTER TABLE `tokens_usuario`
-  ADD PRIMARY KEY (`id`),
-  ADD UNIQUE KEY `uq_tokens_hash` (`token_hash`),
-  ADD KEY `idx_tokens_usuario_tipo` (`usuario_id`,`tipo`),
-  ADD KEY `idx_tokens_expira` (`expira_en`);
-
-ALTER TABLE `usuarios`
-  ADD PRIMARY KEY (`id`),
-  ADD UNIQUE KEY `uq_usuarios_correo` (`correo`);
-
-ALTER TABLE `valores_agregados`
-  ADD PRIMARY KEY (`id`);
-
-ALTER TABLE `autores`              MODIFY `id` int(11) NOT NULL AUTO_INCREMENT;
-ALTER TABLE `bitacora`             MODIFY `id` bigint(20) NOT NULL AUTO_INCREMENT;
-ALTER TABLE `categorias_blog`      MODIFY `id` int(11) NOT NULL AUTO_INCREMENT;
-ALTER TABLE `citas`                MODIFY `id` int(11) NOT NULL AUTO_INCREMENT;
-ALTER TABLE `configuracion_sitio`  MODIFY `id` int(11) NOT NULL AUTO_INCREMENT;
-ALTER TABLE `mensajes_contacto`    MODIFY `id` int(11) NOT NULL AUTO_INCREMENT;
-ALTER TABLE `oficinas`             MODIFY `id` int(11) NOT NULL AUTO_INCREMENT;
-ALTER TABLE `publicaciones`        MODIFY `id` int(11) NOT NULL AUTO_INCREMENT;
-ALTER TABLE `publicacion_imagenes` MODIFY `id` int(11) NOT NULL AUTO_INCREMENT;
-ALTER TABLE `redes_sociales`       MODIFY `id` int(11) NOT NULL AUTO_INCREMENT;
-ALTER TABLE `servicios`            MODIFY `id` int(11) NOT NULL AUTO_INCREMENT;
-ALTER TABLE `servicio_items`       MODIFY `id` int(11) NOT NULL AUTO_INCREMENT;
-ALTER TABLE `tokens_usuario`       MODIFY `id` int(11) NOT NULL AUTO_INCREMENT;
-ALTER TABLE `usuarios`             MODIFY `id` int(11) NOT NULL AUTO_INCREMENT;
-ALTER TABLE `valores_agregados`    MODIFY `id` int(11) NOT NULL AUTO_INCREMENT;
-
-ALTER TABLE `bitacora`
-  ADD CONSTRAINT `fk_bitacora_usuario` FOREIGN KEY (`usuario_id`) REFERENCES `usuarios` (`id`) ON DELETE SET NULL;
-
-ALTER TABLE `citas`
-  ADD CONSTRAINT `fk_citas_oficina` FOREIGN KEY (`oficina_id`) REFERENCES `oficinas` (`id`),
-  ADD CONSTRAINT `fk_citas_servicio` FOREIGN KEY (`servicio_id`) REFERENCES `servicios` (`id`),
-  ADD CONSTRAINT `fk_citas_usuario` FOREIGN KEY (`usuario_id`) REFERENCES `usuarios` (`id`) ON DELETE SET NULL;
-
-ALTER TABLE `configuracion_sitio`
-  ADD CONSTRAINT `fk_config_actualizado_por` FOREIGN KEY (`actualizado_por`) REFERENCES `usuarios` (`id`) ON DELETE SET NULL;
-
-ALTER TABLE `mensajes_contacto`
-  ADD CONSTRAINT `fk_mensajes_atendido_por` FOREIGN KEY (`atendido_por`) REFERENCES `usuarios` (`id`) ON DELETE SET NULL,
-  ADD CONSTRAINT `fk_mensajes_servicio` FOREIGN KEY (`servicio_id`) REFERENCES `servicios` (`id`) ON DELETE SET NULL,
-  ADD CONSTRAINT `fk_mensajes_usuario` FOREIGN KEY (`usuario_id`) REFERENCES `usuarios` (`id`) ON DELETE SET NULL;
-
-ALTER TABLE `publicaciones`
-  ADD CONSTRAINT `fk_publicaciones_autor` FOREIGN KEY (`autor_id`) REFERENCES `autores` (`id`),
-  ADD CONSTRAINT `fk_publicaciones_categoria` FOREIGN KEY (`categoria_id`) REFERENCES `categorias_blog` (`id`),
-  ADD CONSTRAINT `fk_publicaciones_creado_por` FOREIGN KEY (`creado_por`) REFERENCES `usuarios` (`id`);
-
-ALTER TABLE `publicacion_imagenes`
-  ADD CONSTRAINT `fk_pub_imagenes_publicacion` FOREIGN KEY (`publicacion_id`) REFERENCES `publicaciones` (`id`) ON DELETE CASCADE;
-
-ALTER TABLE `servicio_items`
-  ADD CONSTRAINT `fk_servicio_items_servicio` FOREIGN KEY (`servicio_id`) REFERENCES `servicios` (`id`) ON DELETE CASCADE;
-
-ALTER TABLE `tokens_usuario`
-  ADD CONSTRAINT `fk_tokens_usuario` FOREIGN KEY (`usuario_id`) REFERENCES `usuarios` (`id`) ON DELETE CASCADE;
-
-ALTER TABLE `carpetas`
-  ADD CONSTRAINT `fk_carpetas_padre` FOREIGN KEY (`carpeta_padre_id`) REFERENCES `carpetas` (`id`) ON DELETE CASCADE,
-  ADD CONSTRAINT `fk_carpetas_creado_por` FOREIGN KEY (`creado_por`) REFERENCES `usuarios` (`id`);
-
-ALTER TABLE `archivos`
-  ADD CONSTRAINT `fk_archivos_carpeta` FOREIGN KEY (`carpeta_id`) REFERENCES `carpetas` (`id`) ON DELETE CASCADE,
-  ADD CONSTRAINT `fk_archivos_subido_por` FOREIGN KEY (`subido_por`) REFERENCES `usuarios` (`id`);
-
-ALTER TABLE `solicitudes_privacidad`
-  ADD CONSTRAINT `fk_solicitudes_atendido_por` FOREIGN KEY (`atendido_por`) REFERENCES `usuarios` (`id`) ON DELETE SET NULL;
-
-COMMIT;
-
-CREATE EVENT IF NOT EXISTS `ev_limpiar_tokens`
-  ON SCHEDULE EVERY 1 DAY
-  DO DELETE FROM `tokens_usuario` WHERE `expira_en` < NOW() - INTERVAL 1 DAY OR `usado_en` IS NOT NULL;
-
-CREATE USER IF NOT EXISTS 'rema_web'@'localhost' IDENTIFIED BY 'CAMBIAR_ESTA_CLAVE';
-
-GRANT SELECT, INSERT, UPDATE, DELETE ON `correccion_rema`.`autores` TO 'rema_web'@'localhost';
-GRANT SELECT, INSERT, UPDATE, DELETE ON `correccion_rema`.`categorias_blog` TO 'rema_web'@'localhost';
-GRANT SELECT, INSERT, UPDATE, DELETE ON `correccion_rema`.`citas` TO 'rema_web'@'localhost';
-GRANT SELECT, INSERT, UPDATE, DELETE ON `correccion_rema`.`configuracion_sitio` TO 'rema_web'@'localhost';
-GRANT SELECT, INSERT, UPDATE, DELETE ON `correccion_rema`.`mensajes_contacto` TO 'rema_web'@'localhost';
-GRANT SELECT, INSERT, UPDATE, DELETE ON `correccion_rema`.`oficinas` TO 'rema_web'@'localhost';
-GRANT SELECT, INSERT, UPDATE, DELETE ON `correccion_rema`.`publicaciones` TO 'rema_web'@'localhost';
-GRANT SELECT, INSERT, UPDATE, DELETE ON `correccion_rema`.`publicacion_imagenes` TO 'rema_web'@'localhost';
-GRANT SELECT, INSERT, UPDATE, DELETE ON `correccion_rema`.`redes_sociales` TO 'rema_web'@'localhost';
-GRANT SELECT, INSERT, UPDATE, DELETE ON `correccion_rema`.`servicios` TO 'rema_web'@'localhost';
-GRANT SELECT, INSERT, UPDATE, DELETE ON `correccion_rema`.`servicio_items` TO 'rema_web'@'localhost';
-GRANT SELECT, INSERT, UPDATE, DELETE ON `correccion_rema`.`tokens_usuario` TO 'rema_web'@'localhost';
-GRANT SELECT, INSERT, UPDATE, DELETE ON `correccion_rema`.`usuarios` TO 'rema_web'@'localhost';
-GRANT SELECT, INSERT, UPDATE, DELETE ON `correccion_rema`.`valores_agregados` TO 'rema_web'@'localhost';
-GRANT SELECT, INSERT, UPDATE, DELETE ON `correccion_rema`.`carpetas` TO 'rema_web'@'localhost';
-GRANT SELECT, INSERT, UPDATE, DELETE ON `correccion_rema`.`archivos` TO 'rema_web'@'localhost';
-GRANT SELECT, INSERT, UPDATE, DELETE ON `correccion_rema`.`solicitudes_privacidad` TO 'rema_web'@'localhost';
-GRANT SELECT, INSERT ON `correccion_rema`.`bitacora` TO 'rema_web'@'localhost';
-
-/*!40101 SET CHARACTER_SET_CLIENT=@OLD_CHARACTER_SET_CLIENT */;
-/*!40101 SET CHARACTER_SET_RESULTS=@OLD_CHARACTER_SET_RESULTS */;
-/*!40101 SET COLLATION_CONNECTION=@OLD_COLLATION_CONNECTION */;
+-- ---------------------------------------------------------------------
+-- 5. Semilla: Usuario Administrador Inicial
+-- Correo: admin@remaconsultores.com
+-- Contraseña temporal: Admin1234#
+-- Hash generado con Argon2id (m=65536, t=1, p=2)
+-- NOTA: El backend también creará automáticamente este administrador si la
+-- tabla 'usuarios' se encuentra vacía al iniciar.
+-- ---------------------------------------------------------------------
+INSERT IGNORE INTO `usuarios` (`id`, `nombre`, `email`, `password_hash`, `rol`, `activo`, `creado_en`, `actualizado_en`)
+VALUES (
+  'a0000000-0000-4000-8000-000000000001',
+  'Administrador REMA',
+  'admin@remaconsultores.com',
+  '$argon2id$v=19$m=65536,t=1,p=2$B5dYn4hK1PzJ8wQ2tLv8mA$w8E6sU2jL5P9rT3vX1bN8qM4yK0hF7eD2aZ9cW3vS1u',
+  'admin',
+  1,
+  NOW(),
+  NOW()
+);

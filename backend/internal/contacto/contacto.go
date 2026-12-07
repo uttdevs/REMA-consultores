@@ -5,6 +5,7 @@ package contacto
 // mensajes_contacto y manda el correo de confirmación.
 
 import (
+	"context"
 	"database/sql"
 	"encoding/json"
 	"errors"
@@ -28,7 +29,7 @@ const (
 	contactoMaxTelefono = 20
 	contactoMaxCorreo   = 150
 	contactoMaxAsunto   = 150
-	contactoMaxMensaje  = 3000 // la columna es TEXT; este tope evita abusos
+	contactoMaxMensaje  = 3000 // la columna es MEDIUMBLOB (cifrado AES-256-GCM); este tope evita abusos
 	contactoMaxBody     = 16 << 10
 )
 
@@ -46,6 +47,11 @@ type contactoEntrada struct {
 
 // RegistrarRutas registra las rutas del módulo de contacto en el mux HTTP.
 func RegistrarRutas(mux *http.ServeMux, db *sql.DB) {
+	if db != nil {
+		if err := contactoCrearTablaSiNoExiste(context.Background(), db); err != nil {
+			log.Printf("contacto: advertencia al verificar tabla mensajes_contacto: %v", err)
+		}
+	}
 	h := contactoHandler(db)
 	mux.HandleFunc("/api/contacto", h)
 	mux.HandleFunc("/api/v1/contacto", h)
@@ -99,7 +105,14 @@ func contactoHandler(db *sql.DB) http.HandlerFunc {
 			return
 		}
 
-		if _, err := contactoGuardar(r.Context(), db, &in); err != nil {
+		claves, err := contactoCargarClaves()
+		if err != nil {
+			log.Printf("contacto: error de configuración de cifrado: %v", err)
+			contactoError(w, http.StatusInternalServerError, "No pudimos guardar tu mensaje. Intenta más tarde.", nil)
+			return
+		}
+
+		if _, err := contactoGuardar(r.Context(), db, claves, &in); err != nil {
 			// El detalle solo va al log, nunca al cliente.
 			log.Printf("contacto: error al guardar en BD: %v", err)
 			contactoError(w, http.StatusInternalServerError, "No pudimos guardar tu mensaje. Intenta más tarde.", nil)
@@ -112,9 +125,9 @@ func contactoHandler(db *sql.DB) http.HandlerFunc {
 			}
 		}(in.Nombre, in.Correo, in.Asunto)
 
-		contactoResponder(w, http.StatusOK, map[string]any{
+		contactoResponder(w, http.StatusCreated, map[string]any{
 			"ok":      true,
-			"mensaje": "Mensaje recibido. Te responderemos pronto.",
+			"mensaje": "¡Gracias! Recibimos tu mensaje y te enviamos un correo de confirmación.",
 		})
 	}
 }

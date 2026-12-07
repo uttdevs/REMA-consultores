@@ -1,5 +1,5 @@
 -- Gestion de usuarios y perfiles profesionales.
--- Requiere el esquema UUID actual de database/schema.sql.
+-- Requiere el esquema UUID actual de database/rema_consultores_F.sql.
 -- La aplicación aplica estos cambios de forma idempotente al iniciar.
 -- Para una instalación manual en una base existente, ejecutar una sola vez.
 
