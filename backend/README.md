@@ -101,7 +101,7 @@ La gestión se integra en la sección **Gestión de usuarios** del panel existen
 
 Al iniciar el backend, el módulo de autenticación añade de forma idempotente las columnas e índices necesarios y crea la tabla de perfiles. Para una instalación que aplique migraciones manualmente, ejecutar una sola vez `database/gestion_usuarios_migration.sql` desde el cliente MySQL/MariaDB conectado a la base indicada por `DB_NAME`. La migración no elimina ni reescribe los usuarios existentes.
 
-Esta migración presupone el esquema UUID vigente de `database/schema.sql` (`usuarios.id` UUID y `usuarios.email`). El archivo `database/rema_consultores_F.sql` es un esquema anterior con columnas e identificadores distintos; no debe usarse como sustituto del esquema actual sin una migración de datos compatible.
+Esta migración presupone el esquema UUID vigente de `database/rema_consultores_F.sql` (`usuarios.id` `CHAR(36)` y `usuarios.email`). Las tablas de módulos futuros que aún no existen en el backend se conservan por separado en `database/future_modules_backup_migration.sql`.
 
 Rutas de administración (todas requieren autenticación y rol `admin`):
 

@@ -1,8 +1,8 @@
 # Configuración del módulo de contacto (variables de entorno)
 
-Módulo: formulario "Envíanos un mensaje" (`POST /api/contacto`). Guarda el mensaje
-en la tabla `mensajes_contacto` (base de datos `correccion_rema`) y envía un correo
-de confirmación a quien escribe.
+Módulo: formulario "Envíanos un mensaje" (`POST /api/contacto` y alias `/api/v1/contacto`).
+Guarda el mensaje cifrado en la tabla `mensajes_contacto` (base de datos
+`rema_consultores`) y envía un correo de confirmación a quien escribe.
 
 Estas variables se configuran en el `.env` (local) o en el panel de variables de
 entorno del hosting (producción). **Nunca se suben al repositorio.**
@@ -11,7 +11,8 @@ entorno del hosting (producción). **Nunca se suben al repositorio.**
 
 | Variable | Obligatoria | Qué poner |
 |---|---|---|
-| `DB_NAME` | Sí | `correccion_rema` (la base de `rema_consultores_F.sql`) |
+| `DB_NAME` | Sí | `rema_consultores` (la base unificada de `database/rema_consultores_F.sql`) |
+| `CONTACT_ENCRYPTION_KEY` | Sí | Clave maestra de 32 bytes (64 hex o base64) para cifrar datos personales en `mensajes_contacto` (`AES-256-GCM`) y derivar el `HMAC-SHA256` de `correo_hash` |
 | `SMTP_HOST` | Sí | `smtp.gmail.com` (si se usa Gmail) |
 | `SMTP_PORT` | No | `587` (STARTTLS, por defecto) o `465` (TLS directo) |
 | `SMTP_USER` | Sí | Correo que enviará las confirmaciones |
@@ -42,12 +43,18 @@ entorno del hosting (producción). **Nunca se suben al repositorio.**
 
 ## Qué se guarda en la base de datos
 
-- Los datos del formulario se guardan en **texto normal** (sin cifrar) en las columnas
-  de `mensajes_contacto`.
-- `correo_hash` es el SHA-256 del correo (sin espacios y en minúsculas), en hexadecimal
-  (64 caracteres). Se calcula en el backend.
-- Si más adelante el equipo decide cifrar los datos, se agregarán aquí las variables
-  de clave correspondientes.
+- Los datos personales del formulario (`nombre`, `empresa`, `telefono`, `correo`,
+  `asunto`, `mensaje`) se cifran en la aplicación con **AES-256-GCM** usando un
+  nonce aleatorio por campo antes de guardarse en las columnas binarias de
+  `mensajes_contacto` (`key_version = 1`).
+- `correo_hash` almacena un **HMAC-SHA256** (64 caracteres hexadecimales) sobre
+  el correo normalizado (sin espacios y en minúsculas), derivado de
+  `CONTACT_ENCRYPTION_KEY` (o de `CONTACT_HASH_KEY` si se configura por separado).
+- Si falta `CONTACT_ENCRYPTION_KEY`, el backend rechaza el guardado con HTTP 500
+  para evitar almacenar datos personales sin cifrar.
+- Para actualizar bases anteriores creadas antes del esquema cifrado, aplicar
+  `database/contacto_encryption_migration.sql` (o dejar que el módulo verifique
+  y migre la tabla al iniciar).
 
 ## Recomendaciones
 

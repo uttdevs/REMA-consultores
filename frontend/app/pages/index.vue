@@ -11,19 +11,62 @@ const services = [
   { name: 'Concursos Mercantiles', image: '/images/concursos.png', points: ['Acompañamiento legal en insolvencia', 'Reestructuración de obligaciones', 'Defensa técnica ante jueces'] },
   { name: 'Capacitación Empresarial', image: '/images/capacitacion.png', points: ['Formación en finanzas y fiscalidad', 'Desarrollo de liderazgo empresarial', 'Talleres estratégicos a medida'] }
 ]
-const form = reactive({ nombre: '', empresa: '', telefono: '', correo: '', asunto: '', mensaje: '' })
+const config = useRuntimeConfig()
+const apiBase = String(config.public.apiBase || '').replace(/\/$/, '')
+
+const form = reactive({
+  nombre: '',
+  empresa: '',
+  telefono: '',
+  correo: '',
+  asunto: '',
+  mensaje: '',
+  acepta_privacidad: false
+})
+const sending = ref(false)
+const statusMessage = ref('')
+const errorMessage = ref('')
+const fieldErrors = ref<Record<string, string>>({})
 
 async function scrollToContact() {
   await navigateTo('/#contacto')
 }
 
-function prepareEmail() {
-  const text = [
-    `Nombre: ${form.nombre}`, `Empresa: ${form.empresa || '-'}`,
-    `Teléfono: ${form.telefono || '-'}`, `Correo: ${form.correo}`,
-    '', 'Mensaje:', form.mensaje
-  ].join('\n')
-  window.location.href = `mailto:contacto@remaconsultores.com?subject=${encodeURIComponent(form.asunto)}&body=${encodeURIComponent(text)}`
+async function submitContact() {
+  if (sending.value) return
+  sending.value = true
+  statusMessage.value = ''
+  errorMessage.value = ''
+  fieldErrors.value = {}
+
+  try {
+    const response = await $fetch<{ ok: boolean; mensaje?: string }>(`${apiBase}/api/contacto`, {
+      method: 'POST',
+      body: {
+        nombre: form.nombre,
+        empresa: form.empresa,
+        telefono: form.telefono,
+        correo: form.correo,
+        asunto: form.asunto,
+        mensaje: form.mensaje,
+        acepta_privacidad: form.acepta_privacidad
+      }
+    })
+    statusMessage.value = response.mensaje || '¡Gracias! Recibimos tu mensaje y te enviamos un correo de confirmación.'
+    form.nombre = ''
+    form.empresa = ''
+    form.telefono = ''
+    form.correo = ''
+    form.asunto = ''
+    form.mensaje = ''
+    form.acepta_privacidad = false
+  } catch (err: unknown) {
+    const payload = (err as { data?: { error?: string; campos?: Record<string, string> } })?.data
+    fieldErrors.value = payload?.campos || {}
+    errorMessage.value = payload?.error || 'No pudimos enviar tu mensaje. Intenta de nuevo en unos minutos.'
+  } finally {
+    sending.value = false
+  }
 }
 </script>
 
@@ -98,15 +141,50 @@ function prepareEmail() {
         </div>
         <div class="form-card">
           <h3>Envíanos un mensaje</h3>
-          <p class="form-help">El botón abrirá tu correo con los datos del mensaje preparados.</p>
-          <form id="contact-form" @submit.prevent="prepareEmail">
-            <div class="form-field"><label for="nombre">Nombre *</label><input id="nombre" v-model.trim="form.nombre" name="nombre" placeholder="Tu nombre" autocomplete="name" required></div>
-            <div class="form-field"><label for="empresa">Empresa</label><input id="empresa" v-model.trim="form.empresa" name="empresa" placeholder="Tu empresa" autocomplete="organization"></div>
-            <div class="form-field"><label for="telefono">Teléfono</label><input id="telefono" v-model.trim="form.telefono" name="telefono" type="tel" placeholder="Tu teléfono" autocomplete="tel"></div>
-            <div class="form-field"><label for="correo">Correo *</label><input id="correo" v-model.trim="form.correo" name="correo" type="email" placeholder="correo@ejemplo.com" autocomplete="email" required></div>
-            <div class="form-field full"><label for="asunto">Asunto *</label><input id="asunto" v-model.trim="form.asunto" name="asunto" placeholder="¿En qué podemos ayudarte?" required></div>
-            <div class="form-field full"><label for="mensaje">Mensaje *</label><textarea id="mensaje" v-model.trim="form.mensaje" name="mensaje" rows="4" placeholder="Cuéntanos sobre tu proyecto" required></textarea></div>
-            <button class="button button-primary full" type="submit">Preparar mensaje <span aria-hidden="true">→</span></button>
+          <p class="form-help">Completa el formulario y recibirás un correo de confirmación al instante.</p>
+          <form id="contact-form" @submit.prevent="submitContact">
+            <div class="form-field">
+              <label for="nombre">Nombre *</label>
+              <input id="nombre" v-model.trim="form.nombre" name="nombre" maxlength="100" placeholder="Tu nombre" autocomplete="name" required>
+              <small v-if="fieldErrors.nombre" class="form-error">{{ fieldErrors.nombre }}</small>
+            </div>
+            <div class="form-field">
+              <label for="empresa">Empresa</label>
+              <input id="empresa" v-model.trim="form.empresa" name="empresa" maxlength="120" placeholder="Tu empresa" autocomplete="organization">
+              <small v-if="fieldErrors.empresa" class="form-error">{{ fieldErrors.empresa }}</small>
+            </div>
+            <div class="form-field">
+              <label for="telefono">Teléfono</label>
+              <input id="telefono" v-model.trim="form.telefono" name="telefono" type="tel" maxlength="20" placeholder="Tu teléfono" autocomplete="tel">
+              <small v-if="fieldErrors.telefono" class="form-error">{{ fieldErrors.telefono }}</small>
+            </div>
+            <div class="form-field">
+              <label for="correo">Correo *</label>
+              <input id="correo" v-model.trim="form.correo" name="correo" type="email" maxlength="150" placeholder="correo@ejemplo.com" autocomplete="email" required>
+              <small v-if="fieldErrors.correo" class="form-error">{{ fieldErrors.correo }}</small>
+            </div>
+            <div class="form-field full">
+              <label for="asunto">Asunto *</label>
+              <input id="asunto" v-model.trim="form.asunto" name="asunto" maxlength="150" placeholder="¿En qué podemos ayudarte?" required>
+              <small v-if="fieldErrors.asunto" class="form-error">{{ fieldErrors.asunto }}</small>
+            </div>
+            <div class="form-field full">
+              <label for="mensaje">Mensaje *</label>
+              <textarea id="mensaje" v-model.trim="form.mensaje" name="mensaje" rows="4" maxlength="3000" placeholder="Cuéntanos sobre tu proyecto" required></textarea>
+              <small v-if="fieldErrors.mensaje" class="form-error">{{ fieldErrors.mensaje }}</small>
+            </div>
+            <div class="form-field full">
+              <label class="form-consent">
+                <input id="acepta_privacidad" v-model="form.acepta_privacidad" name="acepta_privacidad" type="checkbox" required>
+                <span>Acepto que mis datos personales sean tratados para atender mi solicitud de contacto conforme al aviso de privacidad. *</span>
+              </label>
+              <small v-if="fieldErrors.acepta_privacidad" class="form-error">{{ fieldErrors.acepta_privacidad }}</small>
+            </div>
+            <p v-if="statusMessage" class="form-alert is-success full" role="status">{{ statusMessage }}</p>
+            <p v-if="errorMessage" class="form-alert is-error full" role="alert">{{ errorMessage }}</p>
+            <button class="button button-primary full" type="submit" :disabled="sending">
+              {{ sending ? 'Enviando mensaje…' : 'Enviar mensaje' }} <span v-if="!sending" aria-hidden="true">→</span>
+            </button>
           </form>
         </div>
       </div>

@@ -1,0 +1,12 @@
+.git
+.github
+docs
+database
+**/node_modules
+**/.nuxt
+**/.output
+**/coverage
+**/test-results
+**/playwright-report
+**/.env
+**/.env.*
